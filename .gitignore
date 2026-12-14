@@ -2,8 +2,7 @@
 **/*.rs.bk
 
 
-# Workflows do projeto original (espelhamento, bots): nao rodar neste repositorio
-/.github/workflows/
+.DS_Store
 
 # Protecao: nunca subir dados pessoais, segredos ou arquivos do jogo
 .env
