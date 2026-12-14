@@ -54,7 +54,7 @@ $env:LARP_SOFT_RT_MISS = '1'
 $env:LARP_RDNA1_AMBIENT = '0.85'
 $env:LARP_RDNA1_AMBIENT_SHADE = '0.85,0.35'
 $env:LARP_RDNA1_AMBIENT_REFLECT = '1.0'
-$env:LARP_RDNA1_AMBIENT_ALPHA = '0'
+# Fumaca e particulas sem brilho dentro de casa: limite sempre ligado no motor (a linha '0' saiu).
 # --- CPU: instrucoes AMD do console viram codigo normal na 1a vez ---
 $env:LARP_SSE4A_PATCH = '1'
 $env:LARP_CLZERO_PATCH = '1'
