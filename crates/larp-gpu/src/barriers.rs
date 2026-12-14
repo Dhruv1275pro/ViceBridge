@@ -82,7 +82,17 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_DEST,
+    D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER,
+    D3D12_RESOURCE_UAV_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12Device, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -371,14 +381,15 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 }
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
-/// list of the layer's own (nothing for none).
+/// list of the layer's own (nothing for none). Falls back to legacy
+/// `ResourceBarrier` when `list` is no `ID3D12GraphicsCommandList7`.
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
     if barriers.is_empty() {
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => record(&list7, &[], barriers),
-        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+        Err(_) => record_legacy(list, &[], barriers),
     }
 }
 
@@ -996,7 +1007,175 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    record_on(list, &[wait.global()], &[]);
+}
+
+/// Records `globals` and `textures` onto `list`, using enhanced barriers when
+/// `list.list7` is present and falling back to legacy `ResourceBarrier`
+/// otherwise.
+fn record_on(list: &HostList, globals: &[Global], textures: &[Texture]) {
+    match &list.list7 {
+        Some(list7) => record(list7, globals, textures),
+        None => record_legacy(&list.list, globals, textures),
+    }
+}
+
+/// Maps an enhanced `D3D12_BARRIER_LAYOUT` to the closest legacy
+/// `D3D12_RESOURCE_STATES` for `ID3D12GraphicsCommandList::ResourceBarrier`.
+pub(crate) fn legacy_state(layout: u32) -> D3D12_RESOURCE_STATES {
+    match layout {
+        LAYOUT_UNDEFINED | LAYOUT_COMMON | 18 | 24 => D3D12_RESOURCE_STATE_COMMON,
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ | 25 => D3D12_RESOURCE_STATE_GENERIC_READ,
+        LAYOUT_RENDER_TARGET => D3D12_RESOURCE_STATE_RENDER_TARGET,
+        LAYOUT_UNORDERED_ACCESS | 20 | 26 => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        LAYOUT_DEPTH_STENCIL_WRITE => D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        LAYOUT_DEPTH_STENCIL_READ => D3D12_RESOURCE_STATE_DEPTH_READ,
+        LAYOUT_SHADER_RESOURCE | 21 => D3D12_RESOURCE_STATES(
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
+        ),
+        27 => D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        LAYOUT_COPY_SOURCE | 22 | 28 => D3D12_RESOURCE_STATE_COPY_SOURCE,
+        LAYOUT_COPY_DEST | 23 | 29 => D3D12_RESOURCE_STATE_COPY_DEST,
+        LAYOUT_RESOLVE_SOURCE => D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+        LAYOUT_RESOLVE_DEST => D3D12_RESOURCE_STATE_RESOLVE_DEST,
+        LAYOUT_SHADING_RATE_SOURCE => D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE,
+        LAYOUT_DISPLAYED => D3D12_RESOURCE_STATE_PRESENT,
+        _ => D3D12_RESOURCE_STATE_COMMON,
+    }
+}
+
+fn legacy_uav(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
+    let p_resource = match resource {
+        // SAFETY: borrowed pointer; the barrier never releases it.
+        Some(r) => unsafe { std::mem::transmute_copy(r) },
+        None => std::mem::ManuallyDrop::new(None),
+    };
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: p_resource }),
+        },
+    }
+}
+
+fn legacy_transition(
+    resource: &ID3D12Resource,
+    subresource: u32,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: subresource,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+fn push_subresource_transitions(
+    out: &mut Vec<D3D12_RESOURCE_BARRIER>,
+    resource: &ID3D12Resource,
+    sub: [u32; 6],
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) {
+    if sub[1] == 0 {
+        out.push(legacy_transition(resource, sub[0], before, after));
+        return;
+    }
+    // SAFETY: `resource` is a live `ID3D12Resource`.
+    let desc = unsafe { resource.GetDesc() };
+    let mips = u32::from(desc.MipLevels).max(1);
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(desc.DepthOrArraySize).max(1)
+    };
+    let planes = if sub[4].saturating_add(sub[5]) > 1 {
+        let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain queries on a live resource and device.
+        unsafe {
+            if resource.GetDevice(&mut device).is_ok()
+                && let Some(device) = &device
+                && device
+                    .CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32)
+                    .is_err()
+            {
+                info.PlaneCount = 1;
+            }
+        }
+        u32::from(info.PlaneCount).max(1)
+    } else {
+        1
+    };
+    let mip_end = sub[0].saturating_add(sub[1]).min(mips);
+    let slice_end = sub[2].saturating_add(sub[3]).min(slices);
+    let plane_end = sub[4].saturating_add(sub[5]).min(planes);
+    if sub[0] == 0 && mip_end == mips && sub[2] == 0 && slice_end == slices && sub[4] == 0 && plane_end == planes {
+        out.push(legacy_transition(resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after));
+        return;
+    }
+    for plane in sub[4]..plane_end {
+        for slice in sub[2]..slice_end {
+            for mip in sub[0]..mip_end {
+                let index = mip + slice * mips + plane * mips * slices;
+                out.push(legacy_transition(resource, index, before, after));
+            }
+        }
+    }
+}
+
+/// Legacy `ResourceBarrier` fallback for devices without `ID3D12GraphicsCommandList7`.
+/// Emits a global UAV barrier (`pResource = NULL`) when `globals` is non-empty,
+/// and translates texture layout transitions (or same-state UAV orders) into
+/// `D3D12_RESOURCE_BARRIER` entries.
+fn record_legacy(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
+    if textures.is_empty() {
+        if !globals.is_empty() {
+            // SAFETY: an open list; a global UAV barrier orders earlier shader/copy work.
+            unsafe { list.ResourceBarrier(std::slice::from_ref(&legacy_uav(None))) };
+        }
+        return;
+    }
+    let has_global_uav = !globals.is_empty();
+    let mut barriers = Vec::with_capacity(usize::from(has_global_uav) + textures.len());
+    if has_global_uav {
+        barriers.push(legacy_uav(None));
+    }
+    for t in textures {
+        if t.resource.is_null() {
+            continue;
+        }
+        // SAFETY: `t.resource` is a live borrowed `ID3D12Resource` held by the caller.
+        let Some(resource) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else {
+            continue;
+        };
+        let before = legacy_state(t.layout[0]);
+        let after = legacy_state(t.layout[1]);
+        if before == after {
+            let uav_order = before == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                || (t.access[0] | t.access[1]) & ACCESS_UNORDERED_ACCESS != 0;
+            if uav_order && !has_global_uav {
+                barriers.push(legacy_uav(Some(resource)));
+            }
+            continue;
+        }
+        push_subresource_transitions(&mut barriers, resource, t.sub, before, after);
+    }
+    if !barriers.is_empty() {
+        // SAFETY: an open list; the barriers outlive the call, and the resources
+        // they borrow are held by the caller.
+        unsafe { list.ResourceBarrier(&barriers) };
+    }
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1071,7 +1250,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            record_on(list, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1112,17 +1291,19 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    record_on(list, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
 
 /// The title's wait for earlier work as [`sync_wait`] records it, into
-/// `list`, a list of ours; the error of its cast to
-/// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
-/// have the interface, `crate::host` `enhanced_barriers`).
+/// `list`, a list of ours; falls back to legacy `ResourceBarrier` when
+/// `list` is no `ID3D12GraphicsCommandList7`.
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
-    record(&list.cast()?, &[FULL], &[]);
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => record(&list7, &[FULL], &[]),
+        Err(_) => record_legacy(list, &[FULL], &[]),
+    }
     Ok(())
 }
 
@@ -1664,5 +1845,29 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn legacy_state_maps_enhanced_layouts() {
+        assert_eq!(legacy_state(LAYOUT_UNDEFINED), D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(legacy_state(LAYOUT_COMMON), D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(legacy_state(LAYOUT_GENERIC_READ), D3D12_RESOURCE_STATE_GENERIC_READ);
+        assert_eq!(legacy_state(LAYOUT_DIRECT_GENERIC_READ), D3D12_RESOURCE_STATE_GENERIC_READ);
+        assert_eq!(legacy_state(LAYOUT_RENDER_TARGET), D3D12_RESOURCE_STATE_RENDER_TARGET);
+        assert_eq!(legacy_state(LAYOUT_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        assert_eq!(legacy_state(LAYOUT_DEPTH_STENCIL_WRITE), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        assert_eq!(legacy_state(LAYOUT_DEPTH_STENCIL_READ), D3D12_RESOURCE_STATE_DEPTH_READ);
+        assert_eq!(
+            legacy_state(LAYOUT_SHADER_RESOURCE),
+            D3D12_RESOURCE_STATES(
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+            ),
+        );
+        assert_eq!(legacy_state(LAYOUT_COPY_SOURCE), D3D12_RESOURCE_STATE_COPY_SOURCE);
+        assert_eq!(legacy_state(LAYOUT_COPY_DEST), D3D12_RESOURCE_STATE_COPY_DEST);
+        assert_eq!(legacy_state(LAYOUT_RESOLVE_SOURCE), D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+        assert_eq!(legacy_state(LAYOUT_RESOLVE_DEST), D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        assert_eq!(legacy_state(LAYOUT_SHADING_RATE_SOURCE), D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE);
+        assert_eq!(legacy_state(LAYOUT_DISPLAYED), D3D12_RESOURCE_STATE_PRESENT);
     }
 }

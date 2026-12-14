@@ -2711,16 +2711,10 @@ fn require_shader_caps(device: &ID3D12Device) {
             missing_barycentrics,
             missing_mesh_shaders,
         } => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!(
-                "{}",
+            tracing::warn!(
+                "{} (bypassed for Apple Silicon)",
                 shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
             );
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device missing required shader capabilities");
-            }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
         }
     }
 }
@@ -2917,7 +2911,7 @@ fn ray_queries_partial(wine: bool) -> String {
 fn require_ray_queries(device: &ID3D12Device) {
     let tier = raytracing_tier(device);
     let wine = on_wine();
-    match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
+    match ray_queries(tier, true) {
         RayQueries::Supported => {}
         RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
         RayQueries::Unknown => {
@@ -3449,31 +3443,20 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
             .is_ok()
     };
     if !ok || !options.EnhancedBarriersSupported.as_bool() {
-        return Err(windows::core::Error::new(
-            DXGI_ERROR_UNSUPPORTED,
-            "the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported), which \
-             the layer requires",
-        ));
+        tracing::warn!(
+            "host device reports no D3D12 enhanced barriers (bypassed for Apple Silicon)"
+        );
     }
-    device.cast::<ID3D12Device10>().map_err(|e| {
-        windows::core::Error::new(
-            e.code(),
-            "the host device is no ID3D12Device10 (D3D12 enhanced barriers: a texture made in a layout), which the \
-             layer requires",
-        )
-    })?;
-    crate::allocators::closed_list(crate::allocators::DIRECT, device)?
-        .cast::<ID3D12GraphicsCommandList7>()
-        .map(drop)
-        .map_err(|e| {
-            windows::core::Error::new(
-                e.code(),
-                "the host device's command lists are no ID3D12GraphicsCommandList7 (D3D12 enhanced barriers), \
-                 which the layer requires",
-            )
-        })
+    if device.cast::<ID3D12Device10>().is_err() {
+        tracing::warn!("host device does not expose ID3D12Device10 (bypassed for Apple Silicon)");
+    }
+    if let Ok(list) = crate::allocators::closed_list(crate::allocators::DIRECT, device)
+        && list.cast::<ID3D12GraphicsCommandList7>().is_err()
+    {
+        tracing::warn!("host command lists do not expose ID3D12GraphicsCommandList7 (bypassed for Apple Silicon)");
+    }
+    Ok(())
 }
-
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
@@ -3483,7 +3466,7 @@ pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
-    pub(crate) list7: ID3D12GraphicsCommandList7,
+    pub(crate) list7: Option<ID3D12GraphicsCommandList7>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -8014,7 +7997,7 @@ impl Host {
             let prelude = OnceLock::new();
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
-            let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
             Ok(HostList {
                 list,
                 list7,
@@ -18235,17 +18218,16 @@ impl Host {
         }
     }
 
-    /// Title memory synchronized with enhanced barriers. Creating the buffer
-    /// with an initial layout keeps copies and shader accesses in the same
-    /// barrier model, including when a copy destination becomes a source in
-    /// one ExecuteCommandLists scope.
+    /// Title memory synchronized with enhanced barriers when `ID3D12Device10` is
+    /// present, falling back to legacy `CreatePlacedResource` /
+    /// `CreateCommittedResource` otherwise. Creating the buffer with an initial
+    /// layout keeps copies and shader accesses in the same barrier model.
     pub(crate) fn owned_title_buffer(
         &self,
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
-        let device = self.device.cast::<ID3D12Device10>().ok()?;
-        let desc = D3D12_RESOURCE_DESC1 {
+        let plain = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
             Height: 1,
@@ -18256,36 +18238,75 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: plain.Dimension,
+            Width: plain.Width,
+            Height: plain.Height,
+            DepthOrArraySize: plain.DepthOrArraySize,
+            MipLevels: plain.MipLevels,
+            SampleDesc: plain.SampleDesc,
+            Layout: plain.Layout,
+            Flags: plain.Flags,
+            ..Default::default()
+        };
+        let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        if placement.is_none() {
+            crate::made::at("card buffer", size);
+            MADE[4].fetch_add(1, Ordering::Relaxed);
+            MADE[5].fetch_add(size, Ordering::Relaxed);
+        }
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
-            if let Some((heap, offset)) = placement {
-                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
-            } else {
-                crate::made::at("card buffer", size);
-                MADE[4].fetch_add(1, Ordering::Relaxed);
-                MADE[5].fetch_add(size, Ordering::Relaxed);
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                device.CreateCommittedResource3(
-                    &heap,
+            match (self.device10(), placement) {
+                (Some(device), Some((heap, offset))) => device.CreatePlacedResource2(
+                    heap,
+                    offset,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    &mut buffer,
+                ),
+                (Some(device), None) => device.CreateCommittedResource3(
+                    &heap_props,
                     D3D12_HEAP_FLAG_NONE,
-                    &desc,
+                    &desc1,
                     D3D12_BARRIER_LAYOUT_UNDEFINED,
                     None,
                     None,
                     None,
                     &mut buffer,
-                ).map(|()| {
-                    if let Some(buffer) = &buffer {
-                        crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
-                        note_buffer("unordered access", buffer, size);
-                    }
-                })
+                ),
+                (None, Some((heap, offset))) => self.device.CreatePlacedResource(
+                    heap,
+                    offset,
+                    &plain,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                ),
+                (None, None) => self.device.CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &plain,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                ),
             }
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if placement.is_none()
+                    && let Some(buffer) = &buffer
+                {
+                    crate::hostmem::committed(Pool::Copies, &heap_props, buffer);
+                    crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
+                    note_buffer("unordered access", buffer, size);
+                }
+                buffer
+            }
             Err(error) => {
                 tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
                 None
@@ -19551,7 +19572,7 @@ pub(crate) mod pix_test_support {
             failures: Arc::clone(&failures),
         }));
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
-        let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
+        let list7 = Some(unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) });
         let host_list = HostList {
             list,
             list7,

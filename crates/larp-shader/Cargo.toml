@@ -13,7 +13,6 @@ zlib-rs.workspace = true
 # Keys of the rules for single programs (`emit::by_hash`).
 blake3.workspace = true
 larp-tracy.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 windows = { workspace = true, optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -21,6 +20,9 @@ windows = { workspace = true, optional = true, features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 
 # The tests that run translations on the host GPU (`emit::buffer_tests`),
 # through `emit::host`.

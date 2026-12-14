@@ -2323,7 +2323,9 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// title's own castable list, none for a texture that is never castable: one
 /// made for views placed in memory). A title texture's is made through
 /// `ID3D12Device10` in host layout `state` (the title's barriers name it,
-/// `crate::barriers`), with that list where the host casts, and without it
+/// `crate::barriers`), falling back to legacy `CreateCommittedResource` /
+/// `CreatePlacedResource` in the mapped legacy state when `ID3D12Device10` is
+/// unavailable; with that list where the host casts, and without it
 /// (and none) where it does not or refuses it; one made for views placed in
 /// memory is the layer's own, placed in a heap in legacy state `state`.
 /// `at`: the address of a title's object at an address (0: none): one in
@@ -2390,9 +2392,18 @@ fn host_texture(
         crate::host::note_texture(what, &texture);
         return Some((texture, Box::default()));
     };
-    let device = host.device10()?;
+    let device10 = host.device10();
+    if device10.is_none() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "host texture: ID3D12Device10 unavailable; falling back to legacy CreateCommittedResource / \
+                 CreatePlacedResource (said once)"
+            );
+        });
+    }
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
-    if !casts.is_empty() && crate::formatviews::casting().is_none() {
+    if !casts.is_empty() && (device10.is_none() || crate::formatviews::casting().is_none()) {
         crate::formatviews::add(crate::formatviews::N::NoCap, 1);
         casts.clear();
     }
@@ -2417,21 +2428,39 @@ fn host_texture(
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
+        let clear_ptr: Option<*const D3D12_CLEAR_VALUE> = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
         let mut texture: Option<ID3D12Resource> = None;
         if let Some((pool_heap, offset)) = &in_pool {
-            let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
-            // SAFETY: as the committed creation below, in a live heap at
-            // an offset of its layout's.
-            let made = unsafe {
-                device.CreatePlacedResource2(
-                    pool_heap,
-                    *offset,
-                    &desc1,
-                    D3D12_BARRIER_LAYOUT(state as i32),
-                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                    (!formats.is_empty()).then_some(formats.as_slice()),
-                    &mut texture,
-                )
+            let made = if let Some(device) = device10 {
+                let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
+                // SAFETY: as the committed creation below, in a live heap at
+                // an offset of its layout's.
+                unsafe {
+                    device.CreatePlacedResource2(
+                        pool_heap,
+                        *offset,
+                        &desc1,
+                        D3D12_BARRIER_LAYOUT(state as i32),
+                        clear_ptr,
+                        (!formats.is_empty()).then_some(formats.as_slice()),
+                        &mut texture,
+                    )
+                }
+            } else {
+                let _zone = larp_tracy::zone!("host texture: CreatePlacedResource");
+                let legacy_state = crate::barriers::legacy_state(state);
+                // SAFETY: as the committed creation below, in a live heap at
+                // an offset of its layout's.
+                unsafe {
+                    host.device.CreatePlacedResource(
+                        pool_heap,
+                        *offset,
+                        &plain,
+                        legacy_state,
+                        clear_ptr,
+                        &mut texture,
+                    )
+                }
             };
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
@@ -2453,23 +2482,41 @@ fn host_texture(
                 }
             }
         }
-        let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
-        // SAFETY: a description of the host's layout, a clear value of the
-        // same (format, then color or depth and stencil), the formats as
-        // many as given; the out pointer is ours.
-        let made = unsafe {
-            device.CreateCommittedResource3(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc1,
-                D3D12_BARRIER_LAYOUT(state as i32),
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                None::<&ID3D12ProtectedResourceSession>,
-                (!formats.is_empty()).then_some(formats.as_slice()),
-                &mut texture,
-            )
-        };
-        made.map(|()| texture)
+        if let Some(device) = device10 {
+            let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
+            // SAFETY: a description of the host's layout, a clear value of the
+            // same (format, then color or depth and stencil), the formats as
+            // many as given; the out pointer is ours.
+            let made = unsafe {
+                device.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT(state as i32),
+                    clear_ptr,
+                    None::<&ID3D12ProtectedResourceSession>,
+                    (!formats.is_empty()).then_some(formats.as_slice()),
+                    &mut texture,
+                )
+            };
+            made.map(|()| texture)
+        } else {
+            let _zone = larp_tracy::zone!("host texture: CreateCommittedResource");
+            let legacy_state = crate::barriers::legacy_state(state);
+            // SAFETY: a description of the host's layout, a clear value of the
+            // same (format, then color or depth and stencil); the out pointer is ours.
+            let made = unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &plain,
+                    legacy_state,
+                    clear_ptr,
+                    &mut texture,
+                )
+            };
+            made.map(|()| texture)
+        }
     };
     let mut made = make(&casts);
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {

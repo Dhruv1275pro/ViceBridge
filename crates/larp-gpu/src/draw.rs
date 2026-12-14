@@ -7854,8 +7854,13 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         format!("DEPTH BOUNDS {min}..{max}")
     });
     if crate::host::host().is_some_and(|h| h.depth_bounds()) {
-        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) on a device that supports depth bounds.
-        unsafe { list.list7.OMSetDepthBounds(min, max) };
+        if let Some(list7) = &list.list7 {
+            // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) on a device that supports depth bounds.
+            unsafe { list7.OMSetDepthBounds(min, max) };
+        } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            // SAFETY: an open list1 on a device that supports depth bounds.
+            unsafe { list1.OMSetDepthBounds(min, max) };
+        }
     }
 }
 

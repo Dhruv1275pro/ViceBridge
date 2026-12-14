@@ -271,8 +271,16 @@ pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Resul
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
 pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::Result<ID3D12GraphicsCommandList> {
     use windows::core::Interface;
-    // SAFETY: plain object creation.
-    unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
+    if let Ok(device4) = device.cast::<ID3D12Device4>() {
+        // SAFETY: plain object creation.
+        return unsafe { device4.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) };
+    }
+    let (lease, list) = create(kind, device)?;
+    // SAFETY: `create` returns an open list; closing it here frees the allocator lease.
+    let closed = unsafe { list.Close() };
+    lease.closed();
+    closed?;
+    Ok(list)
 }
 
 const USED: usize = 0;
