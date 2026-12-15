@@ -2285,6 +2285,7 @@ thread_local! {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.replace(bits)
 }

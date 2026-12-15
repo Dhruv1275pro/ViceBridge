@@ -1,4 +1,4 @@
-# AURA launcher: starts the game with bin\aura.exe as an Xbox Series S and waits for it to end.
+# ViceBridge launcher: starts the game with bin\ViceBridge.exe as an Xbox Series S and waits for it to end.
 # Started by aura.cmd. -Intro keeps the game's intro video.
 #
 # The game's folder is read from game-dir.txt (configure.cmd writes it), the frame-rate cap and the
@@ -6,10 +6,11 @@
 # game's saves and settings, and the log stay there too: cache\, data\, logs\play.log (written anew at
 # each launch).
 param([switch]$Intro, [switch]$SeriesS)
-$modeName = 'aura'
+$modeName = 'vicebridge'
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
+$exe = Join-Path $bin 'ViceBridge.exe'
 
 $gameFile = Join-Path $here 'game-dir.txt'
 if (-not (Test-Path $gameFile)) { throw 'no game-dir.txt: run configure.cmd first / rode o configure.cmd primeiro' }
@@ -82,19 +83,19 @@ $env:LARP_SHADER_REPLACE = Join-Path $bin 'shader-replace-softrt'
 # Heap de shaders da NVIDIA no padrao do driver (512 MiB) derruba o jogo com 0x887A0005:
 # se ainda estiver no padrao, pede administrador uma vez para subir para 1024 MiB.
 try {
-    $heap = & (Join-Path $bin 'aura.exe') nv-profile 2>$null | Out-String
-    if ($heap -match "aura\.exe: in no profile|aura\.exe: [^\r\n]*512 MiB") {
-        Write-Host 'AURA: heap de shaders da NVIDIA em 512 MiB (causa o crash 0x887A0005). Aceite o pedido de administrador para corrigir (uma vez so).'
-        Start-Process -FilePath (Join-Path $bin 'aura.exe') -ArgumentList 'nv-profile', '--mb', '1024' -Verb RunAs -Wait -WindowStyle Hidden
+    $heap = & $exe nv-profile 2>$null | Out-String
+    if ($heap -match "(?:ViceBridge|aura)\.exe: in no profile|(?:ViceBridge|aura)\.exe: [^\r\n]*512 MiB") {
+        Write-Host 'ViceBridge: heap de shaders da NVIDIA em 512 MiB (causa o crash 0x887A0005). Aceite o pedido de administrador para corrigir (uma vez so).'
+        Start-Process -FilePath $exe -ArgumentList 'nv-profile', '--mb', '1024' -Verb RunAs -Wait -WindowStyle Hidden
     }
-} catch { Write-Warning "AURA: heap de shaders nao corrigido ($($_.Exception.Message)). Rode fix-nvidia-crash-ADMIN.cmd como administrador." }
+} catch { Write-Warning "ViceBridge: heap de shaders nao corrigido ($($_.Exception.Message)). Rode fix-nvidia-crash-ADMIN.cmd como administrador." }
 
 # Memoria: RAM + arquivo de paginacao abaixo de 32 GB fecha o jogo ou deixa texturas sem carregar.
 try {
     $os = Get-CimInstance Win32_OperatingSystem
     $commitGb = [math]::Round($os.TotalVirtualMemorySize / 1MB)
     if ($commitGb -lt 32) {
-        Write-Warning ("AURA: RAM + arquivo de paginacao = $commitGb GB. O jogo precisa de 32 GB ou mais (40 recomendado): " +
+        Write-Warning ("ViceBridge: RAM + arquivo de paginacao = $commitGb GB. O jogo precisa de 32 GB ou mais (40 recomendado): " +
             "aumente o arquivo de paginacao (Sistema > Sobre > Configuracoes avancadas > Desempenho > Memoria virtual). " +
             "RAM + page file = $commitGb GB; the game needs 32 GB or more (40 recommended): raise the page file.")
     }
@@ -117,13 +118,12 @@ Write-Host "log:  $log"
 # O jogo escreve o log (cabecalho e linhas do jogo) direto num arquivo so, enquanto roda: se ele
 # travar e a janela for fechada, o logs\play.log ja tem tudo. / The game writes its whole log to one
 # file as it runs: if it hangs and the window is closed, logs\play.log already holds everything.
-$exe = Join-Path $bin 'aura.exe'
 $line = '"' + $exe + '" ' + ($args_ -join ' ') + ' > "' + $log + '" 2>&1'
 $p = Start-Process -FilePath $env:ComSpec -ArgumentList ('/d /s /c "' + $line + '"') -NoNewWindow -PassThru
 $null = $p.Handle
 # prioridade acima do normal para o processo do jogo
 for ($i = 0; $i -lt 50; $i++) {
-    $game = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='aura.exe'" -ErrorAction SilentlyContinue
+    $game = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='ViceBridge.exe'" -ErrorAction SilentlyContinue
     if ($game) {
         try { (Get-Process -Id $game.ProcessId).PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch { }
         break
@@ -146,7 +146,7 @@ if ($text) { $text = $text -replace '\x1b\[[0-9;]*m', '' }
 if ($text) {
     $why = $null
     if ($text -match '(?m)^build\s+unknown \(') {
-        $why = "A VERSAO DO SEU JOGO NAO E SUPORTADA: o AURA so funciona com a build b99f876b do game_scarlett_master.exe (veja a linha 'build' no log). Use os arquivos do jogo dessa build.`nYOUR GAME VERSION IS NOT SUPPORTED: AURA only runs build b99f876b of game_scarlett_master.exe (see the 'build' line in the log)."
+        $why = "A VERSAO DO SEU JOGO NAO E SUPORTADA: o ViceBridge so funciona com a build b99f876b do game_scarlett_master.exe (veja a linha 'build' no log). Use os arquivos do jogo dessa build.`nYOUR GAME VERSION IS NOT SUPPORTED: ViceBridge only runs build b99f876b of game_scarlett_master.exe (see the 'build' line in the log)."
     } elseif ($text -match '(?m)^gpu\s+[^\r\n]*vendor 0x1002' -or ($text -notmatch '(?m)^gpu\s' -and $text -match 'vendor=0x1002')) {
         $why = "ESTA E A VERSAO PARA NVIDIA E SUA PLACA E AMD. RX 6000 ou mais nova: baixe a release 'AURA AMD'. RX 580 / RX 570: baixe a release 'AURA RX 580'. RX 5000 e Vega nao funcionam.`nTHIS IS THE NVIDIA BUILD AND YOUR CARD IS AMD. RX 6000 and newer: get the 'AURA AMD' release. RX 580 / RX 570: get the 'AURA RX 580' release."
     } elseif ($text -match 'enhanced barriers|host device: unsupported GPU' -or $p.ExitCode -eq 78) {
@@ -157,8 +157,8 @@ if ($text) {
     if ($why) {
         Write-Host ''
         Write-Host $why -ForegroundColor Yellow
-        "AURA launcher: $($why -replace "`n", ' / ')" | Add-Content -LiteralPath $log
-        "AURA launcher: $($why -replace "`n", ' / ')" | Add-Content -LiteralPath $kept
+        "ViceBridge launcher: $($why -replace "`n", ' / ')" | Add-Content -LiteralPath $log
+        "ViceBridge launcher: $($why -replace "`n", ' / ')" | Add-Content -LiteralPath $kept
     }
 }
 exit $p.ExitCode

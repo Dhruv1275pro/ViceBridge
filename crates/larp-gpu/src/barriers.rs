@@ -1080,6 +1080,51 @@ fn legacy_transition(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LegacySubresources {
+    All,
+    Ranges {
+        mips: u32,
+        slices: u32,
+        mip_start: u32,
+        mip_end: u32,
+        slice_start: u32,
+        slice_end: u32,
+        plane_start: u32,
+        plane_end: u32,
+    },
+}
+
+fn plan_legacy_subresources(
+    sub: [u32; 6],
+    mips: u32,
+    slices: u32,
+    known_planes: Option<u32>,
+) -> LegacySubresources {
+    let mip_end = sub[0].saturating_add(sub[1]).min(mips);
+    let slice_end = sub[2].saturating_add(sub[3]).min(slices);
+    let planes = known_planes.unwrap_or(1);
+    let plane_end = sub[4].saturating_add(sub[5]).min(planes);
+    if sub[0] == 0
+        && mip_end == mips
+        && sub[2] == 0
+        && slice_end == slices
+        && known_planes.is_some_and(|p| sub[4] == 0 && plane_end == p)
+    {
+        return LegacySubresources::All;
+    }
+    LegacySubresources::Ranges {
+        mips,
+        slices,
+        mip_start: sub[0],
+        mip_end,
+        slice_start: sub[2],
+        slice_end,
+        plane_start: sub[4],
+        plane_end,
+    }
+}
+
 fn push_subresource_transitions(
     out: &mut Vec<D3D12_RESOURCE_BARRIER>,
     resource: &ID3D12Resource,
@@ -1099,36 +1144,50 @@ fn push_subresource_transitions(
     } else {
         u32::from(desc.DepthOrArraySize).max(1)
     };
-    let planes = if sub[4].saturating_add(sub[5]) > 1 {
+    let mip_end = sub[0].saturating_add(sub[1]).min(mips);
+    let slice_end = sub[2].saturating_add(sub[3]).min(slices);
+    let check_planes = sub[4].saturating_add(sub[5]) > 1
+        || (sub[0] == 0 && mip_end == mips && sub[2] == 0 && slice_end == slices && sub[4] == 0);
+    let known_planes = if check_planes {
         let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
         let mut device: Option<ID3D12Device> = None;
+        let mut ok = false;
         // SAFETY: plain queries on a live resource and device.
         unsafe {
             if resource.GetDevice(&mut device).is_ok()
                 && let Some(device) = &device
                 && device
                     .CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32)
-                    .is_err()
+                    .is_ok()
             {
-                info.PlaneCount = 1;
+                ok = true;
             }
         }
-        u32::from(info.PlaneCount).max(1)
+        ok.then(|| u32::from(info.PlaneCount).max(1))
     } else {
-        1
+        None
     };
-    let mip_end = sub[0].saturating_add(sub[1]).min(mips);
-    let slice_end = sub[2].saturating_add(sub[3]).min(slices);
-    let plane_end = sub[4].saturating_add(sub[5]).min(planes);
-    if sub[0] == 0 && mip_end == mips && sub[2] == 0 && slice_end == slices && sub[4] == 0 && plane_end == planes {
-        out.push(legacy_transition(resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after));
-        return;
-    }
-    for plane in sub[4]..plane_end {
-        for slice in sub[2]..slice_end {
-            for mip in sub[0]..mip_end {
-                let index = mip + slice * mips + plane * mips * slices;
-                out.push(legacy_transition(resource, index, before, after));
+    match plan_legacy_subresources(sub, mips, slices, known_planes) {
+        LegacySubresources::All => {
+            out.push(legacy_transition(resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after));
+        }
+        LegacySubresources::Ranges {
+            mips,
+            slices,
+            mip_start,
+            mip_end,
+            slice_start,
+            slice_end,
+            plane_start,
+            plane_end,
+        } => {
+            for plane in plane_start..plane_end {
+                for slice in slice_start..slice_end {
+                    for mip in mip_start..mip_end {
+                        let index = mip + slice * mips + plane * mips * slices;
+                        out.push(legacy_transition(resource, index, before, after));
+                    }
+                }
             }
         }
     }
@@ -1869,5 +1928,25 @@ mod tests {
         assert_eq!(legacy_state(LAYOUT_RESOLVE_DEST), D3D12_RESOURCE_STATE_RESOLVE_DEST);
         assert_eq!(legacy_state(LAYOUT_SHADING_RATE_SOURCE), D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE);
         assert_eq!(legacy_state(LAYOUT_DISPLAYED), D3D12_RESOURCE_STATE_PRESENT);
+    }
+
+    #[test]
+    fn single_plane_range_does_not_collapse_multiplane_texture_to_all() {
+        assert_eq!(
+            plan_legacy_subresources([0, 4, 0, 1, 0, 1], 4, 1, Some(2)),
+            LegacySubresources::Ranges {
+                mips: 4,
+                slices: 1,
+                mip_start: 0,
+                mip_end: 4,
+                slice_start: 0,
+                slice_end: 1,
+                plane_start: 0,
+                plane_end: 1,
+            },
+        );
+        assert_eq!(plan_legacy_subresources([0, 4, 0, 1, 0, 2], 4, 1, Some(2)), LegacySubresources::All);
+        assert_eq!(plan_legacy_subresources([0, 4, 0, 1, 0, 1], 4, 1, Some(1)), LegacySubresources::All);
+        assert_ne!(plan_legacy_subresources([0, 4, 0, 1, 0, 1], 4, 1, None), LegacySubresources::All);
     }
 }

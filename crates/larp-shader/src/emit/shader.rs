@@ -1358,6 +1358,7 @@ fn record(what: impl FnOnce() -> String) {
 
 /// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
 #[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
     let out = f();

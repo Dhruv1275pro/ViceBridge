@@ -2711,10 +2711,21 @@ fn require_shader_caps(device: &ID3D12Device) {
             missing_barycentrics,
             missing_mesh_shaders,
         } => {
-            tracing::warn!(
-                "{} (bypassed for Apple Silicon)",
-                shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
-            );
+            let wine = on_wine();
+            if wine {
+                tracing::warn!(
+                    "{} (bypassed on Wine / D3DMetal)",
+                    shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, wine)
+                );
+            } else {
+                // The log is the process' stderr, so this one line reaches both.
+                tracing::error!("{}", shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, wine));
+                // A test binary on such a box fails that test instead of leaving.
+                if cfg!(test) {
+                    panic!("host device missing required shader capabilities");
+                }
+                std::process::exit(EXIT_UNSUPPORTED_GPU);
+            }
         }
     }
 }
@@ -2911,7 +2922,7 @@ fn ray_queries_partial(wine: bool) -> String {
 fn require_ray_queries(device: &ID3D12Device) {
     let tier = raytracing_tier(device);
     let wine = on_wine();
-    match ray_queries(tier, true) {
+    match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT") || wine) {
         RayQueries::Supported => {}
         RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
         RayQueries::Unknown => {
@@ -3444,19 +3455,23 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
     };
     if !ok || !options.EnhancedBarriersSupported.as_bool() {
         tracing::warn!(
-            "host device reports no D3D12 enhanced barriers (bypassed for Apple Silicon)"
+            "host device reports no D3D12 enhanced barriers (using legacy ResourceBarrier fallback)"
         );
     }
     if device.cast::<ID3D12Device10>().is_err() {
-        tracing::warn!("host device does not expose ID3D12Device10 (bypassed for Apple Silicon)");
+        tracing::warn!("host device does not expose ID3D12Device10 (using legacy resource creation fallback)");
     }
-    if let Ok(list) = crate::allocators::closed_list(crate::allocators::DIRECT, device)
-        && list.cast::<ID3D12GraphicsCommandList7>().is_err()
+    if crate::allocators::closed_list(crate::allocators::DIRECT, device)?
+        .cast::<ID3D12GraphicsCommandList7>()
+        .is_err()
     {
-        tracing::warn!("host command lists do not expose ID3D12GraphicsCommandList7 (bypassed for Apple Silicon)");
+        tracing::warn!(
+            "host command lists do not expose ID3D12GraphicsCommandList7 (using legacy ResourceBarrier fallback)"
+        );
     }
     Ok(())
 }
+
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 

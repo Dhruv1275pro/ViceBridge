@@ -9,10 +9,10 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-"%~dp0bin\aura.exe" nv-profile --mb 1024 
+"%~dp0bin\ViceBridge.exe" nv-profile --mb 1024 
 echo.
 echo Conferindo:
-"%~dp0bin\aura.exe" nv-profile
+"%~dp0bin\ViceBridge.exe" nv-profile
 echo.
 echo Pronto. Agora abra o aura.cmd normalmente (sem administrador).
 pause

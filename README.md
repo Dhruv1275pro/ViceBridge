@@ -46,10 +46,11 @@ Upstream AURA / `larp` relies on newer Direct3D 12 features such as **Enhanced B
 ## Building
 
 ### Windows (`x86_64-pc-windows-msvc`)
-bash
-git clone [https://github.com/](https://github.com/)<your-username>/ViceBridge.git
+```bash
+git clone https://github.com/Dhruv1275pro/ViceBridge.git
 cd ViceBridge
-cargo build --release
+cargo build --release -p larp --target x86_64-pc-windows-msvc
+```
 
 
 ## Credits & License
