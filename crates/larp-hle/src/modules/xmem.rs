@@ -409,7 +409,9 @@ pub extern "system" fn XMemVirtualAlloc(
         // The GPU side copies only the pages the title wrote since its last
         // copy (`larp_gpu`, decision 0007); placeholders cannot be
         // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        let write_watch_off = std::env::var_os("LARP_WRITE_WATCH")
+            .is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "0"));
+        if kind & MEM_RESERVE_PLACEHOLDER == 0 && !write_watch_off {
             kind |= MEM_WRITE_WATCH;
         }
     }

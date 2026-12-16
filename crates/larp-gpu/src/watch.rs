@@ -790,6 +790,11 @@ fn missing_runs(set: &BTreeSet<usize>, first: usize, last: usize) -> Vec<(usize,
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    if std::env::var_os("LARP_WRITE_WATCH")
+        .is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "0"))
+    {
+        return None;
+    }
     let _zone = larp_tracy::zone_fine!("guards: guard a range");
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
