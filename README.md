@@ -2,8 +2,8 @@
 
 **Xbox Series → Windows D3D12 compatibility layer (AURA / larp fork)** with legacy D3D12 fallbacks targeting **Windows**, **macOS Apple Silicon (Wine + D3DMetal)**, and **Linux (Wine / Proton + VKD3D-Proton)**.
 
-> **Status:** Highly Experimental / Untested.  
-> Runtime behavior is unverified and requires real-world testing—titles may fail to boot, render incorrectly, or crash.  
+> **Status:** Experimental — active macOS (Wine + Rosetta 2 + D3DMetal) bring-up.  
+> Core desktop/Windows and Linux runtimes remain unverified in this fork; macOS bring-up has reached live D3D12/D3DMetal overlay rendering and shader pipeline compilation, though menu/gameplay and audio are still in progress.  
 > ViceBridge does not include any game files, copyrighted assets, or third-party proprietary DLLs. You must supply your own legally obtained title files.
 
 ---
@@ -18,20 +18,38 @@ Upstream AURA / `larp` relies on newer Direct3D 12 features such as **Enhanced B
 
 ## Key Changes from Upstream (AURA / larp)
 
-* **Enhanced Barriers Bypass & Legacy Fallback:** Detects missing `ID3D12Device10` / `ID3D12GraphicsCommandList7` support, logs a warning, and falls back to legacy `ResourceBarrier` transitions.
-* **Legacy Resource Creation:** Adds `CreateCommittedResource` and `CreatePlacedResource` fallback paths where newer D3D12.10+ creation APIs (`CreateCommittedResource3` / `CreatePlacedResource2`) are unavailable.
+* **Enhanced Barriers & `ID3D12Device10` Bypass:** Checks `EnhancedBarriersSupported` in addition to `QueryInterface::<ID3D12Device10>()` (preventing D3DMetal from calling stubbed `CreateCommittedResource3` / `CreatePlacedResource2`), falling back to legacy `ResourceBarrier`, `CreateCommittedResource`, and `CreatePlacedResource`.
+* **Wine 7.7 / Rosetta 2 Memory & Fault Bypasses:** Emulates `MEM_RESERVE_PLACEHOLDER` and `VirtualAlloc`/`VirtualFree` placeholder split/coalesce operations (`0x8002`) in `xmem`, plus opt-in `LARP_WC_DEMAND=0` and `LARP_WRITE_WATCH=0` bypasses for macOS Wine/Rosetta 2 faults.
+* **Lazy Pipeline Mode (`LARP_LAZY_PIPELINES=1`):** Opt-in switch to skip prewarming the ~50k–60k startup/listed pipeline queue and compile only pipelines actively requested by draws/dispatches.
 * **Cross-Platform Crate Isolation:** Guards Windows-specific bindings with `cfg(windows)` where appropriate so non-GPU crates can build and run unit tests natively on macOS.
-* **Upstream AURA Base:** Retains upstream ray-tracing workarounds and VRAM pinning behavior.
+* **Upstream AURA Base:** Retains upstream ray-tracing workarounds (`LARP_ALLOW_NO_RT`, `LARP_SOFT_RT`), CPU instruction patching, and VRAM pinning behavior.
 
 ---
 
-## Target Platforms (Untested / Requires Testing)
+## macOS Bring-Up Progress (Wine 7.7 + Rosetta 2 + D3DMetal)
+
+Observed on Apple Silicon (MacBook Air 8 GB, macOS Darwin 27.0.0, Whisky `wine64` / Wine 7.7 + Rosetta 2 + D3DMetal):
+
+### Working
+* **PE Load & Import Binding:** Maps the Xbox Series title executable and title DLLs with `0` missing imports.
+* **Memory & CPU Compatibility:** Passes early `System Init` via `xmem` legacy `MEM_RESERVE` + placeholder split/coalesce emulation, `LARP_WC_DEMAND=0`, `LARP_WRITE_WATCH=0`, and runtime instruction patches (`extrq`/`insertq`, `clzero`, `monitorx`/`mwaitx`).
+* **D3D12 / D3DMetal Presentation:** Creates the D3D12 device (`AMD Compatibility Mode`, host DXR disabled via `LARP_ALLOW_NO_RT=1`), allocates host textures via legacy `CreateCommittedResource`/`CreatePlacedResource`, opens the swapchain, and renders the live overlay at **60 fps (`16.7 ms/frame`)**.
+* **Pipeline Compilation:** Reached live D3DMetal pipeline compilation without crashing (`Compiling pipelines 4500 / 50503` observed at ~150 pipelines/min before manually stopping to add lazy compilation).
+
+### In Progress / Known Limitations
+* **Upfront Shader/PSO Compile Time:** Under Wine's ~10 GiB commit cap, commit-headroom throttling limits compilation to 2 workers (~150 pipelines/min), and D3DMetal does not currently populate `cache/pipelines/` blobs via `GetCachedBlob`. Use `LARP_LAZY_PIPELINES=1` to defer non-drawn pipelines while testing menu bring-up.
+* **Menu & 3D Gameplay:** Still advancing past upfront pipeline compilation (`Compiling pipelines`) to reach and verify the main menu and 3D scenes.
+* **Audio (Muted):** Standard WASAPI (`IAudioClient`) probes work on Wine 7.7, but `ISpatialAudioClient::IsAudioObjectFormatSupported` returns `E_NOTIMPL` (`0x80004001`), so audio currently runs muted until an `ISpatialAudioClient` → `IAudioClient` shim is added or Wine adds spatial audio support.
+
+---
+
+## Target Platforms
 
 | Platform | Translation Layer | Status |
 |---|---|---|
-| **Windows 10/11 (x64)** | Native D3D12 | Untested runtime — builds/type-checks |
-| **macOS (Apple Silicon)** | Wine + D3DMetal (GPTK) | Untested runtime — primary fallback target |
-| **Linux (x64)** | Wine / Proton + VKD3D-Proton | Theoretically possible — untested |
+| **Windows 10/11 (x64)** | Native D3D12 | Untested runtime in this fork — CI builds & runs unit tests |
+| **macOS (Apple Silicon)** | Wine 7.7 + Rosetta 2 + D3DMetal | Partial bring-up — 60 fps D3D12 swapchain & overlay, compiling pipelines (`4500 / 50503`), audio muted |
+| **Linux (x64)** | Wine / Proton + VKD3D-Proton | Theoretically possible — untested in this fork |
 
 ---
 

@@ -1339,13 +1339,27 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
+/// `LARP_LAZY_PIPELINES=1` (off unless set): skips upfront prewarming of
+/// listed/created pipelines so only pipelines actually drawn or dispatched are
+/// compiled on demand (`ready`).
+fn lazy_pipelines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_on(std::env::var("LARP_LAZY_PIPELINES").ok().as_deref());
+        if on {
+            tracing::info!("pipelines: lazy mode on (LARP_LAZY_PIPELINES=1); compiling only on draw/dispatch");
+        }
+        on
+    })
+}
+
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+    if lazy_pipelines() || queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -1396,6 +1410,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // the queue hand back the one already queued or made, so a variant is
     // never queued twice.
     if quad_prewarm()
+        && !lazy_pipelines()
         && !PHASES_DONE.load(Ordering::Relaxed)
         && let Some(g) = p.graphics.as_deref()
         && g.takes_quad_mask()
@@ -1501,6 +1516,11 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
 fn listed() {
+    if lazy_pipelines() {
+        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        tracing::info!("pipelines: skipping listed prewarm (LARP_LAZY_PIPELINES=1)");
+        return;
+    }
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
@@ -2633,13 +2653,19 @@ fn preload_done(made: u64) {
 
 const PRELOAD_FLUSH_S: u64 = 120;
 
+/// Whether an environment flag value asks to enable a mode: `1`, `on`,
+/// `true`, or `yes` (case and surrounding whitespace ignored).
+fn switch_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 /// Whether `LARP_PRELOAD`'s value asks for a preload run, which leaves
 /// before any input: only `1` (or `on`, `true`, `yes`), case and
 /// surrounding whitespace ignored. Anything else, empty and `0 ` (cmd
 /// keeps the space in `set LARP_PRELOAD=0 && ...`) among them, is a
 /// normal run.
 fn preload_asked(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    switch_on(value)
 }
 
 /// `LARP_PRELOAD_FLUSH_S`'s value in seconds, [`PRELOAD_FLUSH_S`] when unset or not a number.
@@ -2772,6 +2798,16 @@ mod tests {
         assert!(!parse_quad_prewarm(Some("11")));
         assert!(parse_quad_prewarm(Some("1")));
         assert!(parse_quad_prewarm(Some(" 1 ")));
+    }
+
+    #[test]
+    fn switch_on_accepts_truthy_words_and_rejects_falsy_values() {
+        for truthy in ["1", " 1 ", "on", "ON", "true", "Yes"] {
+            assert!(switch_on(Some(truthy)), "{truthy}");
+        }
+        for falsy in [None, Some(""), Some("0"), Some("0 "), Some("off"), Some("false"), Some("2")] {
+            assert!(!switch_on(falsy), "{falsy:?}");
+        }
     }
 
     #[test]
