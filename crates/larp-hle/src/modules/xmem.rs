@@ -160,21 +160,78 @@ fn release_reservation(base: usize, free: impl FnOnce() -> bool) -> bool {
     freed
 }
 
-/// The title's `VirtualFree` (kernel32 and the memory API set, listed only
-/// while [`tracking`]): the host's, and a released reservation of the
-/// title's is forgotten ([`release_reservation`]).
+/// Whether this process runs under Wine (`ntdll.dll` exports `wine_get_version`).
+pub(crate) fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded on Windows/Wine.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// The title's `VirtualFree` (kernel32 and the memory API set): forwards to
+/// the host's `VirtualFree`, handles placeholder split/coalesce flags as
+/// no-ops inside fallback `legacy_reservations` on older Wine, and forgets
+/// released reservations when `tracking()` is on.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
+        && physical().is_legacy(address as usize)
+    {
+        return 1;
+    }
     // SAFETY: the title's own arguments, to the host function of the same name.
     let free = || unsafe { VirtualFree(address, size, kind) };
     if kind & MEM_RELEASE == 0 {
         return free();
     }
     let mut freed = 0;
-    release_reservation(address as usize, || {
+    if tracking() {
+        release_reservation(address as usize, || {
+            freed = free();
+            freed != 0
+        });
+    } else {
         freed = free();
-        freed != 0
-    });
+    }
+    if freed != 0 && size == 0 {
+        let mut phys = physical();
+        phys.reservations.remove(&(address as usize));
+        phys.legacy_reservations.remove(&(address as usize));
+    }
     freed
+}
+
+/// The title's `VirtualAlloc`: passes through normally, or strips
+/// placeholder flags when committing inside a fallback `legacy_reservations`
+/// span on older Wine.
+extern "system" fn title_virtual_alloc(
+    address: *mut c_void,
+    size: usize,
+    mut kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    if !address.is_null()
+        && kind & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER) != 0
+        && physical().is_legacy(address as usize)
+    {
+        kind &= !(MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER);
+        if kind & MEM_COMMIT == 0 {
+            kind |= MEM_COMMIT;
+        }
+    }
+    // SAFETY: the title's own arguments, cleaned of unsupported placeholder flags if legacy.
+    unsafe { VirtualAlloc(address, size, kind, protect) }
 }
 
 /// Forgets the reservations of `recorded` (a copy) that the walk dropped
@@ -2169,10 +2226,35 @@ pub(crate) fn release_module() -> HleModule {
     HleModule {
         name: "xmem release",
         dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: vec![crate::HleExport {
-            name: "VirtualFree",
-            address: title_virtual_free as *const () as usize,
-        }],
+        exports: vec![
+            crate::HleExport {
+                name: "VirtualFree",
+                address: title_virtual_free as *const () as usize,
+            },
+            crate::HleExport {
+                name: "VirtualAlloc",
+                address: title_virtual_alloc as *const () as usize,
+            },
+        ],
+    }
+}
+
+/// Wine placeholder fallback for `VirtualFree` / `VirtualAlloc` when
+/// `LARP_TITLE_MEMORY=title` is off.
+pub(crate) fn legacy_memory_module() -> HleModule {
+    HleModule {
+        name: "xmem legacy",
+        dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
+        exports: vec![
+            crate::HleExport {
+                name: "VirtualFree",
+                address: title_virtual_free as *const () as usize,
+            },
+            crate::HleExport {
+                name: "VirtualAlloc",
+                address: title_virtual_alloc as *const () as usize,
+            },
+        ],
     }
 }
 

@@ -69,6 +69,8 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
     ];
     if title_memory {
         all.push(xmem::release_module());
+    } else if xmem::on_wine() {
+        all.push(xmem::legacy_memory_module());
     }
     all
 }
