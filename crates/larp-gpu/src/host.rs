@@ -7889,16 +7889,23 @@ impl Host {
             let relaxed = ok && options.RelaxedFormatCastingSupported.as_bool();
             let device = self.device.cast::<ID3D12Device10>().ok();
             let device10 = device.is_some();
-            (device.filter(|_| relaxed), relaxed, device10)
+            (device.filter(|_| relaxed && enhanced_barriers_supported()), relaxed, device10)
         });
         (device.as_ref(), *relaxed, *device10)
     }
 
     /// The host device as `ID3D12Device10`, whose creation calls take a
     /// texture's first layout (`crate::resource` `host_texture`).
+    ///
+    /// Returns `None` when enhanced barriers are unsupported: D3DMetal
+    /// exposes `ID3D12Device10` on `QueryInterface` while reporting
+    /// `EnhancedBarriersSupported = false` and returning `E_FAIL` from
+    /// `CreateCommittedResource3`.
     pub(crate) fn device10(&self) -> Option<&'static ID3D12Device10> {
         static DEVICE: OnceLock<Option<ID3D12Device10>> = OnceLock::new();
-        DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()
+        DEVICE
+            .get_or_init(|| enhanced_barriers_supported().then(|| self.device.cast().ok()).flatten())
+            .as_ref()
     }
 
     /// Whether the host GPU supports the depth bounds test; logged once.

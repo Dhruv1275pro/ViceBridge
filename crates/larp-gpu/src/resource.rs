@@ -2317,6 +2317,19 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     d
 }
 
+/// Maps an enhanced `D3D12_BARRIER_LAYOUT` to the closest legal legacy
+/// `D3D12_RESOURCE_STATES` for `CreateCommittedResource` /
+/// `CreatePlacedResource`, stripping state bits forbidden by `flags`.
+fn legacy_initial_state(
+    flags: u32,
+    layout: u32,
+) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES {
+    let raw = crate::barriers::legacy_state(layout).0 as u32;
+    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
+        crate::host::legal_for(flags, raw) as i32,
+    )
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -2448,7 +2461,7 @@ fn host_texture(
                 }
             } else {
                 let _zone = larp_tracy::zone!("host texture: CreatePlacedResource");
-                let legacy_state = crate::barriers::legacy_state(state);
+                let legacy_state = legacy_initial_state(d.flags, state);
                 // SAFETY: as the committed creation below, in a live heap at
                 // an offset of its layout's.
                 unsafe {
@@ -2502,7 +2515,7 @@ fn host_texture(
             made.map(|()| texture)
         } else {
             let _zone = larp_tracy::zone!("host texture: CreateCommittedResource");
-            let legacy_state = crate::barriers::legacy_state(state);
+            let legacy_state = legacy_initial_state(d.flags, state);
             // SAFETY: a description of the host's layout, a clear value of the
             // same (format, then color or depth and stencil); the out pointer is ours.
             let made = unsafe {
@@ -4393,5 +4406,18 @@ mod resource_desc1_tests {
             );
             assert!(placed_out.is_null());
         }
+    }
+
+    #[test]
+    fn legacy_initial_state_strips_forbidden_bits_for_resource_flags() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        };
+        // WaterTarget: ALLOW_RENDER_TARGET (1) | ALLOW_UNORDERED_ACCESS (4) in UAV layout (3).
+        assert_eq!(legacy_initial_state(5, 3), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        // LAYOUT_SHADER_RESOURCE (6) on a resource with DENY_SHADER_RESOURCE (8) strips SRV bits.
+        assert_eq!(legacy_initial_state(8, 6), D3D12_RESOURCE_STATE_COMMON);
+        // LAYOUT_UNORDERED_ACCESS (3) without ALLOW_UNORDERED_ACCESS (4) strips UAV bit.
+        assert_eq!(legacy_initial_state(1, 3), D3D12_RESOURCE_STATE_COMMON);
     }
 }
