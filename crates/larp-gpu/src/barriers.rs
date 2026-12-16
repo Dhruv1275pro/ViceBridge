@@ -387,9 +387,12 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     if barriers.is_empty() {
         return;
     }
-    match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
-        Err(_) => record_legacy(list, &[], barriers),
+    if crate::host::enhanced_barriers_supported()
+        && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+    {
+        record(&list7, &[], barriers);
+    } else {
+        record_legacy(list, &[], barriers);
     }
 }
 
@@ -1359,9 +1362,12 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// `list`, a list of ours; falls back to legacy `ResourceBarrier` when
 /// `list` is no `ID3D12GraphicsCommandList7`.
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
-    match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[FULL], &[]),
-        Err(_) => record_legacy(list, &[FULL], &[]),
+    if crate::host::enhanced_barriers_supported()
+        && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+    {
+        record(&list7, &[FULL], &[]);
+    } else {
+        record_legacy(list, &[FULL], &[]);
     }
     Ok(())
 }

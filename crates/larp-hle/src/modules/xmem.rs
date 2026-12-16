@@ -399,6 +399,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
+    let wants_placeholder = kind & MEM_RESERVE_PLACEHOLDER != 0;
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
@@ -433,8 +434,22 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
+        // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
+        at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                &mut parameter,
+                1,
+            )
+        };
+    }
     if at.is_null()
-        && placeholder
+        && wants_placeholder
         && constrained
         && std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
     {
@@ -457,21 +472,39 @@ pub extern "system" fn XMemVirtualAlloc(
                 1,
             )
         };
+        if at.is_null() && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
+            // SAFETY: retrying into the freshly freed low-4GiB cushion without placeholder flag.
+            at = unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    base,
+                    size,
+                    kind,
+                    protect,
+                    &mut parameter,
+                    1,
+                )
+            };
+        }
         legacy_placeholder = !at.is_null();
     }
-    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
-        // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
-        at = unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                base,
-                size,
-                kind,
-                protect,
-                &mut parameter,
-                1,
-            )
-        };
+    // Wine 7.7 ignores `MEM_ADDRESS_REQUIREMENTS` in `NtAllocateVirtualMemoryEx`
+    // and can place `ADDRESS_32BIT` reservations above 4 GiB; relocate into a
+    // free sub-4 GiB gap via `VirtualAlloc` if needed.
+    if constrained && flags & ADDRESS_32BIT != 0 {
+        let out_of_32bit = !at.is_null() && (at as usize).saturating_add(size) > (1usize << 32);
+        if out_of_32bit {
+            // SAFETY: release allocation placed above 4 GiB before retrying below 4 GiB.
+            unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+            at = std::ptr::null_mut();
+        }
+        if at.is_null() {
+            release_low4g_cushion();
+            at = alloc_low4g(size, kind, protect);
+            if !at.is_null() && wants_placeholder {
+                legacy_placeholder = true;
+            }
+        }
     }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
@@ -516,7 +549,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
-    if (kind & MEM_RESERVE_PLACEHOLDER != 0 || legacy_placeholder) && !at.is_null() {
+    if (wants_placeholder || legacy_placeholder) && !at.is_null() {
         let mut physical = physical();
         physical.reservations.insert(at as usize, size);
         if legacy_placeholder {
@@ -524,6 +557,42 @@ pub extern "system" fn XMemVirtualAlloc(
         }
     }
     at
+}
+
+/// Scans `< 4 GiB` for a free 64 KiB-aligned span of `size` bytes and
+/// reserves/commits it explicitly via `VirtualAlloc` when `VirtualAlloc2`
+/// ignores `MEM_ADDRESS_REQUIREMENTS`.
+fn alloc_low4g(size: usize, kind: u32, protect: u32) -> *mut c_void {
+    use windows_sys::Win32::System::Memory::MEM_FREE;
+    let mut addr: usize = PAGE;
+    let limit: usize = 1usize << 32;
+    while addr < limit {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our own process address space.
+        let got = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                addr as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 || info.RegionSize == 0 {
+            break;
+        }
+        let region_start = info.BaseAddress as usize;
+        let region_end = region_start.saturating_add(info.RegionSize).min(limit);
+        let aligned = region_start.next_multiple_of(PAGE);
+        if info.State == MEM_FREE && aligned.saturating_add(size) <= region_end {
+            // SAFETY: reserving inside a verified free sub-4 GiB span.
+            let at = unsafe { VirtualAlloc(aligned as *const c_void, size, kind, protect) };
+            if !at.is_null() {
+                return at;
+            }
+        }
+        addr = region_end;
+    }
+    std::ptr::null_mut()
 }
 
 /// Logs the largest free gap and large occupied regions (>= 32 MiB) below 4 GiB

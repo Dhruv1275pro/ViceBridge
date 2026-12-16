@@ -3445,6 +3445,12 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
 /// barriers (`crate::barriers`), and a title texture's host texture is
 /// made in the layout the title names, which `ID3D12Device10` takes. The
 /// error names the missing one; a device without it is no host device.
+static ENHANCED_BARRIERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn enhanced_barriers_supported() -> bool {
+    ENHANCED_BARRIERS.load(Ordering::Relaxed)
+}
+
 fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
     // SAFETY: writes `options` of the given size.
@@ -3453,22 +3459,25 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
             .is_ok()
     };
-    if !ok || !options.EnhancedBarriersSupported.as_bool() {
+    let has_options12 = ok && options.EnhancedBarriersSupported.as_bool();
+    if !has_options12 {
         tracing::warn!(
             "host device reports no D3D12 enhanced barriers (using legacy ResourceBarrier fallback)"
         );
     }
-    if device.cast::<ID3D12Device10>().is_err() {
+    let has_device10 = device.cast::<ID3D12Device10>().is_ok();
+    if !has_device10 {
         tracing::warn!("host device does not expose ID3D12Device10 (using legacy resource creation fallback)");
     }
-    if crate::allocators::closed_list(crate::allocators::DIRECT, device)?
+    let has_list7 = crate::allocators::closed_list(crate::allocators::DIRECT, device)?
         .cast::<ID3D12GraphicsCommandList7>()
-        .is_err()
-    {
+        .is_ok();
+    if !has_list7 {
         tracing::warn!(
             "host command lists do not expose ID3D12GraphicsCommandList7 (using legacy ResourceBarrier fallback)"
         );
     }
+    ENHANCED_BARRIERS.store(has_options12 && has_device10 && has_list7, Ordering::Relaxed);
     Ok(())
 }
 
@@ -8012,7 +8021,9 @@ impl Host {
             let prelude = OnceLock::new();
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
-            let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+            let list7 = enhanced_barriers_supported()
+                .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
+                .flatten();
             Ok(HostList {
                 list,
                 list7,
@@ -8481,7 +8492,9 @@ impl Host {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
-            if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+            if enhanced_barriers_supported()
+                && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+            {
                 let global = D3D12_GLOBAL_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC_COPY,
                     SyncAfter: D3D12_BARRIER_SYNC_COPY,
