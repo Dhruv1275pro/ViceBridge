@@ -14,14 +14,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_PARAMETER, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile, MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS,
+    PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile, UnmapViewOfFile2, VirtualAlloc,
+    VirtualAlloc2, VirtualFree, VirtualProtect, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -412,6 +413,7 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    let mut legacy_placeholder = false;
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let mut at = unsafe {
@@ -429,6 +431,32 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if at.is_null()
+        && placeholder
+        && constrained
+        && std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
+    {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "XMemVirtualAlloc: MEM_RESERVE_PLACEHOLDER unsupported; using legacy MEM_RESERVE + MEM_COMMIT fallback"
+            );
+        });
+        kind &= !MEM_RESERVE_PLACEHOLDER;
+        // SAFETY: same address requirements without placeholder flag for older Wine hosts.
+        at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                &mut parameter,
+                1,
+            )
+        };
+        legacy_placeholder = !at.is_null();
+    }
     if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
         // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
         at = unsafe {
@@ -480,8 +508,12 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
-    if kind & MEM_RESERVE_PLACEHOLDER != 0 && !at.is_null() {
-        physical().reservations.insert(at as usize, size);
+    if (kind & MEM_RESERVE_PLACEHOLDER != 0 || legacy_placeholder) && !at.is_null() {
+        let mut physical = physical();
+        physical.reservations.insert(at as usize, size);
+        if legacy_placeholder {
+            physical.legacy_reservations.insert(at as usize, size);
+        }
     }
     at
 }
@@ -719,10 +751,37 @@ const PAGE: usize = 64 << 10;
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
 /// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, and whether it is the
-/// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+/// Then its bytes, which of its places hold a page, whether it is the
+/// alias pool's ([`alias_pool_pages`]: a view of such a section is not
+/// committed when it is mapped), and which pages were written back in legacy
+/// fallback mode.
+struct Section(
+    HANDLE,
+    Box<[std::sync::atomic::AtomicU64]>,
+    usize,
+    Mutex<Places>,
+    bool,
+    Box<[std::sync::atomic::AtomicU64]>,
+);
+
+impl Section {
+    fn any_written(&self, start: usize, pages: usize) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        (start..start + pages).any(|i| (self.5[i / 64].load(Acquire) >> (i % 64)) & 1 != 0)
+    }
+
+    fn is_written(&self, page: usize) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        (self.5[page / 64].load(Acquire) >> (page % 64)) & 1 != 0
+    }
+
+    fn mark_written(&self, start: usize, pages: usize) {
+        use std::sync::atomic::Ordering::Release;
+        for i in start..start + pages {
+            self.5[i / 64].fetch_or(1 << (i % 64), Release);
+        }
+    }
+}
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -877,6 +936,8 @@ struct Physical {
     /// The title's reservations that take physical pages, by base: their
     /// length ([`Physical::wanted`]).
     reservations: BTreeMap<usize, usize>,
+    /// Reservations that fell back to plain `MEM_RESERVE` (no placeholders).
+    legacy_reservations: BTreeMap<usize, usize>,
     /// Mapped views by address: their length and what they show.
     views: BTreeMap<usize, (usize, Slice)>,
     /// The placeholders known to cover exactly a range (`map` needs no
@@ -989,6 +1050,14 @@ impl Physical {
         let (&base, &len) = self.reservations.range(..=address).next_back()?;
         (address < base + len).then(|| (address - base) / PAGE)
     }
+
+    /// Whether `address` lies inside a fallback `MEM_RESERVE` reservation.
+    fn is_legacy(&self, address: usize) -> bool {
+        self.legacy_reservations
+            .range(..=address)
+            .next_back()
+            .is_some_and(|(&base, &len)| address < base + len)
+    }
 }
 
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
@@ -1062,7 +1131,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let written = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool, written));
     PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let mut physical = physical();
     let first = physical.next_page;
@@ -1371,6 +1441,9 @@ const VIEW_MOST: usize = 64 * PAGE;
 /// too ([`joins`]).
 fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slice: Slice) -> bool {
     let fresh = (base, base + len);
+    if physical.is_legacy(base) {
+        return map_legacy(physical, base, len, slice, fresh);
+    }
     let mut joined = 0;
     if let Some((&at, (size, s))) = physical.views.range(..base).next_back()
         && at + size == base
@@ -1490,6 +1563,94 @@ fn join_split(physical: &mut Physical, base: usize, len: usize, spared: [bool; 2
         physical.placeholders.one(base, len);
     }
     joined
+}
+
+/// Legacy `MEM_RESERVE` fallback for hosts without `MEM_RESERVE_PLACEHOLDER`.
+fn map_legacy(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (usize, usize)) -> bool {
+    // SAFETY: `[base, base + len)` lies inside a reserved `MEM_RESERVE` span.
+    if unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        tracing::warn!(
+            address = format_args!("{base:#x}"),
+            len,
+            error = %std::io::Error::last_os_error(),
+            "physical pages: legacy commit failed"
+        );
+        return false;
+    }
+    sync_from_section(base, len, &slice);
+    let (from, to) = (fresh.0.clamp(base, base + len), fresh.1.clamp(base, base + len));
+    if from < to {
+        larp_gpu::title_memory_remapped(from, to - from);
+    }
+    larp_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+    physical.views.insert(base, (len, slice));
+    larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
+    true
+}
+
+fn sync_to_section(base: usize, len: usize, slice: &Slice) {
+    if slice.section.4 || len == 0 {
+        return;
+    }
+    let offset = (slice.index * PAGE) as u64;
+    // SAFETY: maps a temporary host view of the section to persist unmapped pages.
+    let view = unsafe {
+        MapViewOfFile(
+            slice.section.0,
+            FILE_MAP_ALL_ACCESS,
+            (offset >> 32) as u32,
+            offset as u32,
+            len,
+        )
+    };
+    if view.Value.is_null() {
+        return;
+    }
+    if commit(view.Value as usize, len, slice) {
+        let mut old = 0u32;
+        // SAFETY: ensures pages are readable even if write-guarded before unmap.
+        let _ = unsafe { VirtualProtect(base as *const c_void, len, PAGE_READWRITE, &mut old) };
+        // SAFETY: both `base` and `view.Value` are valid committed `len`-byte spans.
+        unsafe { std::ptr::copy_nonoverlapping(base as *const u8, view.Value.cast::<u8>(), len) };
+        slice.section.mark_written(slice.index, len / PAGE);
+    }
+    // SAFETY: `view` was mapped by `MapViewOfFile` above.
+    unsafe { UnmapViewOfFile(view) };
+}
+
+fn sync_from_section(base: usize, len: usize, slice: &Slice) {
+    let pages = len / PAGE;
+    if slice.section.4 || pages == 0 || !slice.section.any_written(slice.index, pages) {
+        return;
+    }
+    let offset = (slice.index * PAGE) as u64;
+    // SAFETY: maps a temporary host view of previously written section pages.
+    let view = unsafe {
+        MapViewOfFile(
+            slice.section.0,
+            FILE_MAP_ALL_ACCESS,
+            (offset >> 32) as u32,
+            offset as u32,
+            len,
+        )
+    };
+    if view.Value.is_null() {
+        return;
+    }
+    for k in 0..pages {
+        if slice.section.is_written(slice.index + k) {
+            // SAFETY: page `slice.index + k` was committed and written via `sync_to_section`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (view.Value as usize + k * PAGE) as *const u8,
+                    (base + k * PAGE) as *mut u8,
+                    PAGE,
+                );
+            }
+        }
+    }
+    // SAFETY: `view` was mapped by `MapViewOfFile` above.
+    unsafe { UnmapViewOfFile(view) };
 }
 
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
@@ -1681,6 +1842,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if len == 0 {
         return;
     }
+    if physical.is_legacy(base) {
+        unmap_legacy(physical, base, len);
+        return;
+    }
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside.
@@ -1737,6 +1902,61 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if at + size > end {
             let index = slice.index + (end - at) / PAGE;
             map(physical, end, at + size - end, Slice { index, ..slice }, (end, end));
+        }
+    }
+}
+
+fn unmap_legacy(physical: &mut Physical, base: usize, len: usize) {
+    let end = base + len;
+    let first = physical
+        .views
+        .range(..=base)
+        .next_back()
+        .filter(|(at, (size, _))| *at + size > base)
+        .map(|(at, _)| *at);
+    let hit: Vec<usize> = first
+        .into_iter()
+        .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
+        .collect();
+    for at in hit {
+        let Some((size, slice)) = physical.views.remove(&at) else {
+            continue;
+        };
+        let (gone, gone_end) = (at.max(base), (at + size).min(end));
+        larp_gpu::title_memory_remapped(gone, gone_end - gone);
+        if at < gone {
+            larp_gpu::title_memory_view_again(at, gone - at);
+        }
+        if gone_end < at + size {
+            larp_gpu::title_memory_view_again(gone_end, at + size - gone_end);
+        }
+        sync_to_section(
+            gone,
+            gone_end - gone,
+            &Slice {
+                index: slice.index + (gone - at) / PAGE,
+                section: slice.section.clone(),
+            },
+        );
+        // SAFETY: decommits only the unmapped pages inside our `MEM_RESERVE` span.
+        unsafe { VirtualFree(gone as *mut c_void, gone_end - gone, MEM_DECOMMIT) };
+        larp_gpu::title_memory_view_call(false, (gone_end - gone) / PAGE, physical.views.len());
+        if at < base {
+            larp_gpu::title_memory_view(at, base - at, slice.section.0 as usize, (slice.index * PAGE) as u64);
+            physical.views.insert(at, (base - at, slice.clone()));
+        }
+        if at + size > end {
+            let tail = Slice {
+                index: slice.index + (end - at) / PAGE,
+                section: slice.section,
+            };
+            larp_gpu::title_memory_view(
+                end,
+                at + size - end,
+                tail.section.0 as usize,
+                (tail.index * PAGE) as u64,
+            );
+            physical.views.insert(end, (at + size - end, tail));
         }
     }
 }
@@ -2251,5 +2471,15 @@ mod tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    #[test]
+    fn legacy_reservations_match_addresses_within_reserved_spans() {
+        let mut phys = Physical::default();
+        phys.legacy_reservations.insert(0x1_0000_0000, 16 * PAGE);
+        assert!(!phys.is_legacy(0x0fff_f000));
+        assert!(phys.is_legacy(0x1_0000_0000));
+        assert!(phys.is_legacy(0x1_0000_0000 + 15 * PAGE));
+        assert!(!phys.is_legacy(0x1_0000_0000 + 16 * PAGE));
     }
 }
