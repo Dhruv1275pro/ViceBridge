@@ -3779,9 +3779,19 @@ fn plane_pass() -> Option<&'static PlanePass> {
     .as_ref()
 }
 
-/// Compiles function `entry` of `source` for `target` with the system's
-/// compiler, as the indirect-argument clamp is (`crate::indirect`).
-pub(crate) fn compile(
+/// Returns ordered legacy shader profiles to retry when a `*_5_1` target
+/// fails under an older runtime compiler (e.g. Wine 7.7 built-in `d3dcompiler_47`).
+fn fallback_shader_targets(target: &str) -> &'static [windows::core::PCSTR] {
+    use windows::core::s;
+    match target {
+        "vs_5_1" => &[s!("vs_5_0"), s!("vs_4_0")],
+        "ps_5_1" => &[s!("ps_5_0"), s!("ps_4_0")],
+        "cs_5_1" => &[s!("cs_5_0"), s!("cs_4_0")],
+        _ => &[],
+    }
+}
+
+fn compile_target(
     source: &str,
     entry: windows::core::PCSTR,
     target: windows::core::PCSTR,
@@ -3825,6 +3835,31 @@ pub(crate) fn compile(
         std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
     };
     Ok(bytes.to_vec())
+}
+
+/// Compiles function `entry` of `source` for `target` with the system's
+/// compiler, as the indirect-argument clamp is (`crate::indirect`).
+///
+/// Falls back from `*_5_1` to `*_5_0` / `*_4_0` if the primary profile fails
+/// (for older Wine built-in `d3dcompiler_47` builds that reject SM 5.1 targets).
+pub(crate) fn compile(
+    source: &str,
+    entry: windows::core::PCSTR,
+    target: windows::core::PCSTR,
+) -> windows::core::Result<Vec<u8>> {
+    match compile_target(source, entry, target) {
+        Ok(bytes) => Ok(bytes),
+        Err(first_err) => {
+            // SAFETY: callers pass ASCII target literals (e.g. `s!("vs_5_1")`).
+            let name = unsafe { target.to_string() }.unwrap_or_default();
+            for &fallback in fallback_shader_targets(&name) {
+                if let Ok(bytes) = compile_target(source, entry, fallback) {
+                    return Ok(bytes);
+                }
+            }
+            Err(first_err)
+        }
+    }
 }
 
 impl PlanePass {
@@ -19788,5 +19823,20 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+
+    #[test]
+    fn shader_target_fallbacks_cover_sm51_profiles() {
+        let names = |targets: &[windows::core::PCSTR]| -> Vec<String> {
+            targets
+                .iter()
+                // SAFETY: static ASCII literals from `fallback_shader_targets`.
+                .map(|t| unsafe { t.to_string() }.unwrap())
+                .collect()
+        };
+        assert_eq!(names(fallback_shader_targets("vs_5_1")), ["vs_5_0", "vs_4_0"]);
+        assert_eq!(names(fallback_shader_targets("ps_5_1")), ["ps_5_0", "ps_4_0"]);
+        assert_eq!(names(fallback_shader_targets("cs_5_1")), ["cs_5_0", "cs_4_0"]);
+        assert!(fallback_shader_targets("vs_5_0").is_empty());
     }
 }
