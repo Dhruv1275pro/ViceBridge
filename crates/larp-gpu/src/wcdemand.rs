@@ -68,6 +68,9 @@ pub fn arm(allocator: usize) {
 /// Whether a reservation with these arguments of `XMemVirtualAlloc` is the
 /// heap's and is to be made without its commit.
 pub fn on_demand(kind: u32, flags: u64, protect: u32) -> bool {
+    if std::env::var_os("LARP_WC_DEMAND").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "0")) {
+        return false;
+    }
     ALLOCATOR.load(Relaxed) != 0 && crate::regions::is_wc_heap(kind, flags, protect)
 }
 

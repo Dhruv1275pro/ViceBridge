@@ -488,14 +488,20 @@ pub extern "system" fn XMemVirtualAlloc(
         if base.is_null() && flags & ADDRESS_32BIT != 0 {
             log_low4g_map();
         }
-    } else if base.is_null() {
-        tracing::debug!(
-            size,
-            kind = format_args!("{kind:#x}"),
-            flags = format_args!("{flags:#x}"),
-            at = format_args!("{at:p}"),
-            "XMemVirtualAlloc: placed by the host"
-        );
+    } else {
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
+            tracing::info!(
+                base = format_args!("{base:p}"),
+                size_mb = size / MIB,
+                asked_kind = format_args!("{asked_kind:#x}"),
+                kind = format_args!("{kind:#x}"),
+                flags = format_args!("{flags:#x}"),
+                at = format_args!("{at:p}"),
+                legacy_placeholder,
+                "XMemVirtualAlloc: ok"
+            );
+        }
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
@@ -1174,6 +1180,15 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    static MAP_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if MAP_LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+        tracing::info!(
+            address = format_args!("{base:#x}"),
+            n,
+            clear = pages.is_null(),
+            "XMemMapPhysicalPages: call"
+        );
+    }
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
