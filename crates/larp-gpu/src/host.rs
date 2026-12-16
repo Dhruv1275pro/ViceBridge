@@ -3781,13 +3781,13 @@ fn plane_pass() -> Option<&'static PlanePass> {
 
 /// Returns ordered legacy shader profiles to retry when a `*_5_1` target
 /// fails under an older runtime compiler (e.g. Wine 7.7 built-in `d3dcompiler_47`).
-fn fallback_shader_targets(target: &str) -> &'static [windows::core::PCSTR] {
+fn fallback_shader_targets(target: &str) -> Option<[windows::core::PCSTR; 2]> {
     use windows::core::s;
     match target {
-        "vs_5_1" => &[s!("vs_5_0"), s!("vs_4_0")],
-        "ps_5_1" => &[s!("ps_5_0"), s!("ps_4_0")],
-        "cs_5_1" => &[s!("cs_5_0"), s!("cs_4_0")],
-        _ => &[],
+        "vs_5_1" => Some([s!("vs_5_0"), s!("vs_4_0")]),
+        "ps_5_1" => Some([s!("ps_5_0"), s!("ps_4_0")]),
+        "cs_5_1" => Some([s!("cs_5_0"), s!("cs_4_0")]),
+        _ => None,
     }
 }
 
@@ -3852,9 +3852,11 @@ pub(crate) fn compile(
         Err(first_err) => {
             // SAFETY: callers pass ASCII target literals (e.g. `s!("vs_5_1")`).
             let name = unsafe { target.to_string() }.unwrap_or_default();
-            for &fallback in fallback_shader_targets(&name) {
-                if let Ok(bytes) = compile_target(source, entry, fallback) {
-                    return Ok(bytes);
+            if let Some(fallbacks) = fallback_shader_targets(&name) {
+                for fallback in fallbacks {
+                    if let Ok(bytes) = compile_target(source, entry, fallback) {
+                        return Ok(bytes);
+                    }
                 }
             }
             Err(first_err)
@@ -19827,9 +19829,10 @@ mod fault_address_tests {
 
     #[test]
     fn shader_target_fallbacks_cover_sm51_profiles() {
-        let names = |targets: &[windows::core::PCSTR]| -> Vec<String> {
+        let names = |targets: Option<[windows::core::PCSTR; 2]>| -> Vec<String> {
             targets
-                .iter()
+                .into_iter()
+                .flatten()
                 // SAFETY: static ASCII literals from `fallback_shader_targets`.
                 .map(|t| unsafe { t.to_string() }.unwrap())
                 .collect()
@@ -19837,6 +19840,6 @@ mod fault_address_tests {
         assert_eq!(names(fallback_shader_targets("vs_5_1")), ["vs_5_0", "vs_4_0"]);
         assert_eq!(names(fallback_shader_targets("ps_5_1")), ["ps_5_0", "ps_4_0"]);
         assert_eq!(names(fallback_shader_targets("cs_5_1")), ["cs_5_0", "cs_4_0"]);
-        assert!(fallback_shader_targets("vs_5_0").is_empty());
+        assert!(names(fallback_shader_targets("vs_5_0")).is_empty());
     }
 }
