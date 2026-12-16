@@ -1,65 +1,77 @@
 # ViceBridge
 
-**Xbox Series → Windows D3D12 compatibility layer (AURA / larp fork)** with legacy D3D12 fallbacks targeting **Windows**, **macOS Apple Silicon (Wine + D3DMetal)**, and **Linux (Wine / Proton + VKD3D-Proton)**.
+**Run Xbox Series games on PC and Mac.**  
+ViceBridge is a compatibility layer (forked from **AURA / larp**) with extra fallbacks so Xbox Series titles can run on **Windows**, **Apple Silicon Macs** (via Wine + D3DMetal), and **Linux** (via Wine / Proton).
 
-> **Status:** Experimental — active macOS (Wine + Rosetta 2 + D3DMetal) bring-up.  
-> Core desktop/Windows and Linux runtimes remain unverified in this fork; macOS bring-up has reached live D3D12/D3DMetal overlay rendering and shader pipeline compilation, though menu/gameplay and audio are still in progress.  
-> ViceBridge does not include any game files, copyrighted assets, or third-party proprietary DLLs. You must supply your own legally obtained title files.
-
----
-
-## Why ViceBridge?
-
-Upstream AURA / `larp` relies on newer Direct3D 12 features such as **Enhanced Barriers**, `ID3D12Device10`, and `ID3D12GraphicsCommandList7`. While those are supported on modern native Windows drivers, Wine-based translation layers like **D3DMetal** (macOS) and **VKD3D-Proton** (Linux)—or older D3D12 setups—can lack them or hit edge-case hangs.
-
-**ViceBridge** adds runtime detection and legacy D3D12 fallback paths to make the layer testable across Windows, macOS (Wine + D3DMetal), and Linux (Wine / Proton).
+> **Current Status:** Experimental macOS bring-up is active.  
+> On an 8 GB MacBook Air, ViceBridge launches the title cleanly, displays the **F10 settings menu**, renders the **Account Picker and loading artwork at 60 fps**, and reaches world entry before hitting macOS's 8 GB unified-memory ceiling. Audio is currently muted on Wine 7.7, and world-entry memory stability is the active focus.  
+>
+> *ViceBridge contains no game files, copyrighted assets, or third-party proprietary DLLs—you must supply your own legally obtained title files.*
 
 ---
 
-## Key Changes from Upstream (AURA / larp)
+## What Works Today
 
-* **Enhanced Barriers & `ID3D12Device10` Bypass:** Checks `EnhancedBarriersSupported` in addition to `QueryInterface::<ID3D12Device10>()` (preventing D3DMetal from calling stubbed `CreateCommittedResource3` / `CreatePlacedResource2`), falling back to legacy `ResourceBarrier`, `CreateCommittedResource`, and `CreatePlacedResource`.
-* **Wine 7.7 / Rosetta 2 Memory & Fault Bypasses:** Emulates `MEM_RESERVE_PLACEHOLDER` and `VirtualAlloc`/`VirtualFree` placeholder split/coalesce operations (`0x8002`) in `xmem`, plus opt-in `LARP_WC_DEMAND=0` and `LARP_WRITE_WATCH=0` bypasses for macOS Wine/Rosetta 2 faults.
-* **Lazy Pipeline Mode (`LARP_LAZY_PIPELINES=1`):** Opt-in switch to skip prewarming the ~50k–60k startup/listed pipeline queue and compile only pipelines actively requested by draws/dispatches.
-* **Shader Profile Fallback (`host::compile`):** Falls back from `vs_5_1` / `ps_5_1` / `cs_5_1` to `*_5_0` and `*_4_0` if `D3DCompile` rejects SM 5.1 profiles (older Wine built-in `d3dcompiler_47`).
-* **Cross-Platform Crate Isolation:** Guards Windows-specific bindings with `cfg(windows)` where appropriate so non-GPU crates can build and run unit tests natively on macOS.
-* **Upstream AURA Base:** Retains upstream ray-tracing workarounds (`LARP_ALLOW_NO_RT`, `LARP_SOFT_RT`), CPU instruction patching, and VRAM pinning behavior.
-
----
-
-## macOS Bring-Up Progress (Wine 7.7 + Rosetta 2 + D3DMetal)
-
-Observed on Apple Silicon (MacBook Air 8 GB, macOS Darwin 27.0.0, Whisky `wine64` / Wine 7.7 + Rosetta 2 + D3DMetal):
-
-### Working
-* **PE Load & Import Binding:** Maps the Xbox Series title executable and title DLLs with `0` missing imports.
-* **Memory & CPU Compatibility:** Passes early `System Init` via `xmem` legacy `MEM_RESERVE` + placeholder split/coalesce emulation, `LARP_WC_DEMAND=0`, `LARP_WRITE_WATCH=0`, and runtime instruction patches (`extrq`/`insertq`, `clzero`, `monitorx`/`mwaitx`).
-* **D3D12 / D3DMetal Presentation & F10 UI:** Creates the D3D12 device (`AMD Compatibility Mode`, host DXR disabled via `LARP_ALLOW_NO_RT=1`), allocates host textures via legacy `CreateCommittedResource`/`CreatePlacedResource`, opens the swapchain, renders the live **F10 Settings overlay** with keyboard input, and presents at **60 fps (`16.7 ms/frame`)**.
-* **On-Demand Draws (`LARP_LAZY_PIPELINES=1`):** Skipped the `~50,503`-pipeline upfront compile (which ran at ~150/min on 2 workers before stopping at `4500 / 50503`), reaching **`20 draws/frame`** with `0` dropped host pipelines and `~41–55%` Metal GPU utilization (~60°C CPU).
-
-### In Progress / Known Limitations
-* **Black Screen Behind F10 (`d3dcompiler_47` / `vs_5_1`):** Wine 7.7's built-in `d3dcompiler_47.dll` rejects `"vs_5_1"` / `"cs_5_1"` (`Unknown compilation target`), causing [`planes.rs`](crates/larp-gpu/src/planes.rs) (`present planes`) to drop the title's scene/UI planes (`0x80004001`) while only the CPU-drawn F10 menu displays. Installing Microsoft's native `d3dcompiler_47.dll` (`winetricks -q d3dcompiler_47` + `WINEDLLOVERRIDES="d3dcompiler_47=n,b"`) or testing the new `host::compile` SM `5_0`/`4_0` fallback is in progress.
-* **Upfront Shader/PSO Compile Time & Cache Persistence:** Under Wine's ~10 GiB commit cap, commit-headroom throttling limits upfront compilation to 2 workers, and D3DMetal does not currently populate `cache/pipelines/` blobs via `GetCachedBlob`. `LARP_LAZY_PIPELINES=1` is recommended on low-RAM Apple Silicon setups.
-* **Menu & 3D Gameplay:** Pending visible display pass output (`planes.rs`) to inspect the title's UI/menu and 3D scenes.
-* **Audio (Muted):** Audio decoding initializes (`first packet decoded`), and standard WASAPI (`IAudioClient`) probes work on Wine 7.7, but `ISpatialAudioClient::IsAudioObjectFormatSupported` returns `E_NOTIMPL` (`0x80004001`), so playback runs muted until an `ISpatialAudioClient` → `IAudioClient` shim is added or Wine adds spatial audio support.
-
----
-
-## Target Platforms
-
-| Platform | Translation Layer | Status |
+| Platform | How it Runs | Current Status |
 |---|---|---|
-| **Windows 10/11 (x64)** | Native D3D12 | Untested runtime in this fork — CI builds & runs unit tests |
-| **macOS (Apple Silicon)** | Wine 7.7 + Rosetta 2 + D3DMetal | Partial bring-up — `60 fps`, `20 draws/frame`, F10 UI live; display planes need native `d3dcompiler_47` (or SM fallback), audio muted |
-| **Linux (x64)** | Wine / Proton + VKD3D-Proton | Theoretically possible — untested in this fork |
+| **macOS (Apple Silicon)** | Wine 7.7 + Rosetta 2 + D3DMetal | **60 fps** menus & loading artwork, **F10 UI**, keyboard/mouse input, reaches world-entry draws (`4,600+ draws/frame`); **audio muted** and **8 GB memory ceiling** at world entry |
+| **Windows 10/11 (x64)** | Native DirectX 12 | Builds in CI; runtime behavior untested in this fork |
+| **Linux (x64)** | Wine / Proton + VKD3D-Proton | Supported by upstream base; untested in this fork |
+
+### Requirements
+* **macOS:** Apple Silicon Mac (M1 or newer), Rosetta 2, and a Wine + **D3DMetal** setup (Whisky, Sikarugir, Mythic, or Game Porting Toolkit). **16 GB+ unified memory strongly recommended** for full world streaming.
+* **Windows:** Windows 10/11 (64-bit), DirectX 12 GPU, Rust (`x86_64-pc-windows-msvc`).
+* **Linux:** Wine or Proton with VKD3D-Proton (Vulkan 1.3+ GPU).
 
 ---
 
-## Requirements
+## Why ViceBridge Exists (Plain Summary)
 
-* **Windows (Native):** Windows 10/11 (64-bit, x86-64), DirectX 12 GPU, Rust (`x86_64-pc-windows-msvc`).
-* **macOS (Apple Silicon):** Apple Silicon Mac (M1 or newer), Rosetta 2, and **Wine** with **D3DMetal** (via Apple's Game Porting Toolkit or a Wine frontend such as Sikarugir, Mythic, or Heroic).
-* **Linux:** **Wine** or **Proton** with **VKD3D-Proton** (Vulkan 1.3+ capable GPU and up-to-date Mesa/NVIDIA drivers).
+The upstream AURA / `larp` project relies on newer Windows DirectX 12 features that Wine translation layers—especially **D3DMetal** on macOS—do not yet implement in full. Without fallbacks, the game crashes immediately on launch or gets stuck behind a black screen or a hours-long shader compile freeze.
+
+ViceBridge adds:
+1. **Older DirectX 12 fallbacks** so D3DMetal doesn't crash on unimplemented Windows 11 APIs.
+2. **macOS Wine / Rosetta 2 memory fixes** so Xbox memory allocations don't trigger fatal access faults.
+3. **On-demand shader loading (`LARP_LAZY_PIPELINES=1`)** so you aren't stuck waiting through 50,000+ upfront shader compiles on a Mac.
+4. **Shader compiler fallbacks & low-RAM throttling** so UI/loading screens render without needing manual Windows DLL workarounds and don't overwhelm Apple's Metal compiler.
+
+---
+
+## macOS Bring-Up Progress (Technical Log)
+
+**Test machine:** Apple Silicon MacBook Air (**8 GB unified RAM**), macOS `Darwin 27.0.0`, Whisky `wine64` (Wine 7.7) + Rosetta 2 + D3DMetal (`AMD Compatibility Mode`, host DXR unavailable).
+
+### Working Milestones
+* **PE Image & DLL Binding:** Maps the Xbox Series main executable and title DLLs cleanly with `0` missing imports.
+* **Memory Mapping & CPU Emulation:** Passes early `System Init` via `xmem` legacy `MEM_RESERVE` + placeholder split/coalesce emulation, `LARP_WC_DEMAND=0`, `LARP_WRITE_WATCH=0`, and runtime instruction patches (`extrq`/`insertq`, `clzero`, `monitorx`/`mwaitx`).
+* **D3D12 / D3DMetal Presentation & F10 Settings:** Initializes the D3D12 device with legacy barriers/resources, opens the `1280x720` swapchain cleanly, and runs the **F10 Settings overlay** with live keyboard navigation at **60 fps (`16.7 ms/frame`)**.
+* **UI, Account Picker & Full-Color Artwork:** With the SM `5_1 → 5_0/4_0` shader fallback in `host::compile` (plus `d3dcompiler_47`), `planes.rs` present planes compile without `0x80004001`, rendering the **Account Picker** prompt and **full-color loading artwork** (`10 draws/frame`, `60 fps`).
+* **Render Phases & World Entry Reached:** Completes `pipelines: the title's render phases are built`, enables mesh shaders (`mesh shaders supported=true`), applies software-RT shader replacements (`shader-replace-softrt`), and enters live world frames (**frame `8282` at `1,710 → 4,609 draws/frame`**; later test reached **frame `10482`**).
+* **On-Demand Pipeline Thermal/Startup Relief:** `LARP_LAZY_PIPELINES=1` bypasses the `50,503`-pipeline upfront compile (~150 pipelines/min before stopping at `4500/50503` at 97°C), keeping loading/menu CPU temps around **~60°C** until world entry.
+
+### Known Issues & Active Bottlenecks
+* **8 GB Unified Memory & Metal OOM (`kIOGPUCommandBufferCallbackErrorOutOfMemory`):**
+  * D3DMetal reports `5461 MB` VRAM and a `10922 MB` DXGI budget on an 8 GB (`8191 MB`) unified-memory Mac, while `tier=0` tiled resources force `pieces.rs` streamed geometry buffers to allocate whole `256 MiB` blocks (`card's own in use` climbing to `3.8–4.0 GB`). Once system RAM hits `~99%` (~60 MB free), Metal purges allocations, fails command buffers with `Code=8 Insufficient Memory`, and triggers a null-write crash in the title (`+0x23cf683`).
+  * `--card-budget 2048` + `LARP_TEXTURE_DETAIL=2` + `LARP_HOST_RAM_FLOOR_MB=1536` reduces live host shadow copies from **`705 MB` down to `182–222 MB`**.
+  * *Important note:* Lowering `--stream-budget` *with* `LARP_STREAM_KEEP_POOL=0` locks the streaming pool at its ceiling (~46,600 refusals/min via `LARP_PAGER_BACKOFF`) and stalls loading indefinitely; keep `LARP_STREAM_KEEP_POOL` at its default (`1`).
+* **Concurrent Metal Shader Compilation (`XPC_ERROR_CONNECTION_INTERRUPTED`):**
+  * Entering frame `8282`/`10482` compiles `~1,000+` mesh/pixel/compute PSOs across background workers plus up to 8 title command-list recording threads (`make_here`) simultaneously, crashing Apple's `MTLCompilerService` XPC (`AGXMetal13_3 Code=2`, marking PSOs as no-op) and spiking memory.
+  * *Mitigation added:* `pipeline/blobs.rs` now serializes `Create*PipelineState` calls via `compile_guard` on low-memory (`<= 12 GiB`) Wine hosts, and `pipeline/make.rs` defaults `<= 10 GiB` Wine hosts to `1` pipeline worker (combined with `LARP_SUBRENDER_WORKERS=5` and `LARP_PIPELINE_BLOBS_MEMORY_MB=128`).
+  * Separate shader incompatibility: a subset of shaders hit `AGXMetal13_3 Code=3 ("Unsupported i64 atomic operation for given target.")` and are marked no-op by D3DMetal.
+* **Pipeline Disk Cache Persistence:** D3DMetal does not currently return cached driver blobs from `ID3D12PipelineState::GetCachedBlob` (`cache/pipelines/` retains no host blobs between runs).
+* **Audio (Muted on Wine 7.7):** Audio packet decoding runs (`first packet decoded`) and standard WASAPI (`IAudioClient`) probes succeed, but `ISpatialAudioClient::IsAudioObjectFormatSupported` returns `E_NOTIMPL` (`0x80004001`), leaving output silent until an `ISpatialAudioClient` → `IAudioClient` fallback is implemented or Wine adds spatial audio support.
+
+---
+
+## Technical Architecture & Changes from Upstream (AURA / larp)
+
+* **Enhanced Barriers & `ID3D12Device10` Bypass (`host.rs`, `resource.rs`):** Gates `Host::device10()` and `Host::format_casting()` on `EnhancedBarriersSupported`, preventing D3DMetal from reaching stubbed `CreateCommittedResource3` / `CreatePlacedResource2` calls (`0x80004005`) and falling back cleanly to `ResourceBarrier`, `CreateCommittedResource`, `CreatePlacedResource`, and legacy initial states.
+* **Wine 7.7 / Rosetta 2 Memory & Fault Bypasses (`xmem.rs`):** Emulates `MEM_RESERVE_PLACEHOLDER` and `VirtualAlloc`/`VirtualFree` placeholder split/coalesce (`0x8002`) operations, with opt-in `LARP_WC_DEMAND=0` and `LARP_WRITE_WATCH=0` switches to avoid Wine/Rosetta 2 virtual-memory faults.
+* **Lazy Pipeline Mode (`LARP_LAZY_PIPELINES=1`, `pipeline/make.rs`, `manifest.rs`):** Skips prewarming the ~50k–60k upfront pipeline queue and compiles only pipelines actively used by draws/dispatches.
+* **Serialized Low-RAM Wine Compiles & Worker Caps (`pipeline/blobs.rs`, `pipeline/make.rs`):** Serializes host `Create*PipelineState` calls behind `compile_guard` on `<= 12 GiB` Wine hosts (or `LARP_PRELOAD_THREADS=1`) and caps unset pipeline workers to `(1, 1)` on `<= 10 GiB` Wine hosts so concurrent compiles do not crash out-of-process compilers or OOM unified RAM.
+* **Shader Profile Fallback (`host::compile`):** Falls back from `vs_5_1` / `ps_5_1` / `cs_5_1` to `*_5_0` and `*_4_0` if `D3DCompile` rejects Shader Model 5.1 targets.
+* **Cross-Platform Crate Isolation:** Guards Windows-specific bindings with `cfg(windows)` where appropriate so non-GPU crates can build and run unit tests natively on macOS.
+* **Upstream AURA Base:** Retains software ray-tracing workarounds (`LARP_ALLOW_NO_RT`, `LARP_SOFT_RT`), CPU instruction patching, residency priority controls, and VRAM budget management (`--card-budget`, `--stream-budget`, `LARP_TEXTURE_DETAIL`).
 
 ---
 
@@ -72,6 +84,7 @@ cd ViceBridge
 cargo build --release -p larp --target x86_64-pc-windows-msvc
 ```
 
+---
 
 ## Credits & License
 

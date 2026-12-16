@@ -2074,7 +2074,6 @@ fn next(worker: usize) -> Arc<Pending> {
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -2086,16 +2085,23 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (workers, while_held) = match asked {
-        Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
-    };
+    let (workers, while_held) = resolved_worker_counts(crate::host::on_wine(), ram_gib, asked, logical);
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
 
+/// Resolves `(steady, while_held)` pipeline workers, capping default Wine runs
+/// on <= 10 GiB hosts to a single worker so shader compilation shares RAM safely.
+fn resolved_worker_counts(on_wine: bool, ram_gib: Option<u64>, asked: Option<usize>, logical: usize) -> (usize, usize) {
+    match asked {
+        Some(n) => (n, n),
+        None if on_wine && ram_gib.is_some_and(|gb| gb <= 10) => (1, 1),
+        None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
+    }
+}
+
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
+pub(super) fn total_ram_gib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -2979,6 +2985,15 @@ mod tests {
         assert!(long_in_play(Duration::from_secs(5), false));
         assert!(!long_in_play(LONG_WAIT - Duration::from_millis(1), false));
         assert!(!long_in_play(Duration::from_secs(5), true));
+    }
+
+    #[test]
+    fn wine_low_ram_defaults_to_single_pipeline_worker() {
+        assert_eq!(resolved_worker_counts(true, Some(7), None, 4), (1, 1));
+        assert_eq!(resolved_worker_counts(true, Some(10), None, 8), (1, 1));
+        assert_eq!(resolved_worker_counts(true, Some(7), Some(2), 4), (2, 2));
+        assert_eq!(resolved_worker_counts(false, Some(7), None, 4), (3, 4));
+        assert_eq!(resolved_worker_counts(true, Some(31), None, 12), (9, 12));
     }
 
     #[test]

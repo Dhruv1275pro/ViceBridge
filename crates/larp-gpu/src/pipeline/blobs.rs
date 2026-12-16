@@ -686,6 +686,29 @@ pub(crate) fn pipeline(
     pipeline_in(store(), name, kind, create, cached_blob)
 }
 
+/// Whether driver PSO creations should be serialized under one mutex so
+/// concurrent compiles from workers and title recording threads do not exhaust
+/// memory or crash out-of-process shader compilers (e.g. Metal XPC under Wine
+/// on 8–12 GiB systems).
+fn should_serialize_compiles(on_wine: bool, ram_gib: Option<u64>, preload_threads: Option<&str>) -> bool {
+    on_wine && (ram_gib.is_some_and(|gb| gb <= 12) || preload_threads.is_some_and(|v| v.trim() == "1"))
+}
+
+/// Serializes host `Create*PipelineState` calls when [`should_serialize_compiles`] holds.
+fn compile_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+    static SERIALIZE: OnceLock<bool> = OnceLock::new();
+    static GATE: Mutex<()> = Mutex::new(());
+    let serialize = *SERIALIZE.get_or_init(|| {
+        let env = std::env::var("LARP_PRELOAD_THREADS").ok();
+        let on = should_serialize_compiles(crate::host::on_wine(), super::make::total_ram_gib(), env.as_deref());
+        if on {
+            tracing::info!("pipeline blobs: serializing driver pipeline compiles on low-memory Wine host");
+        }
+        on
+    });
+    serialize.then(|| GATE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 fn pipeline_in<T>(
     store: Option<&Store>,
     name: &str,
@@ -704,6 +727,7 @@ fn pipeline_in<T>(
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
+                let _compile = compile_guard();
                 let _call = call("load", name);
                 create(Some(&blob))
             };
@@ -753,6 +777,7 @@ fn pipeline_in<T>(
     };
     let created = Instant::now();
     let pso = {
+        let _compile = compile_guard();
         let _call = call("make", name);
         create(None)?
     };

@@ -519,3 +519,15 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn low_ram_or_single_worker_wine_serializes_driver_compiles() {
+    assert!(!should_serialize_compiles(false, Some(7), None));
+    assert!(!should_serialize_compiles(false, Some(8), Some("1")));
+    assert!(!should_serialize_compiles(true, Some(31), None));
+    assert!(!should_serialize_compiles(true, Some(31), Some("2")));
+    assert!(should_serialize_compiles(true, Some(7), None));
+    assert!(should_serialize_compiles(true, Some(12), None));
+    assert!(should_serialize_compiles(true, Some(31), Some("1")));
+    assert!(should_serialize_compiles(true, None, Some(" 1 ")));
+}
