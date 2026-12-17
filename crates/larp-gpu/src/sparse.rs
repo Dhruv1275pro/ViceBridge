@@ -265,6 +265,11 @@ pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whether `device` supports reserved tiled resources for streamed geometry (`Class::Geometry`).
+pub(crate) fn geometry_supported(device: &ID3D12Device) -> bool {
+    tier(device) >= Class::Geometry.tier()
+}
+
 /// Round a non-empty byte width up to whole chunks without overflowing.
 fn round_up_to_chunk(size: u64, chunk: u64) -> Option<u64> {
     if chunk == 0 {

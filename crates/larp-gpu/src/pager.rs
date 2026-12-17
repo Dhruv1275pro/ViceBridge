@@ -225,6 +225,19 @@ fn budget_from(from: u8) -> &'static str {
     }
 }
 
+/// Unified-memory Wine hosts (e.g. 8 GB Apple Silicon Macs) can report DXGI
+/// `DedicatedVideoMemory` above 10 GiB, bypassing [`auto_stream_budget`]'s
+/// < 10 GiB gate. Clamp the physical figure to installed host RAM on `<= 10 GiB`
+/// Wine hosts so streaming categories still scale down instead of staying at
+/// console defaults.
+fn effective_physical_vram(physical: u64, on_wine: bool, host_ram: u64) -> u64 {
+    if on_wine && host_ram > 0 && host_ram <= (10 << 30) {
+        physical.min(host_ram)
+    } else {
+        physical
+    }
+}
+
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
@@ -252,7 +265,11 @@ fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let physical = effective_physical_vram(
+        crate::host::host().map_or(0, |h| h.adapter_memory()),
+        crate::host::on_wine(),
+        crate::host::physical_ram_bytes(),
+    );
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     let asked = auto_stream_budget(asked, process, physical);
     if asked == 0 {
@@ -1469,6 +1486,19 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn effective_physical_vram_clamps_inflated_dxgi_vram_on_low_ram_wine() {
+        const MIB: u64 = 1 << 20;
+        let d3dmetal_vram = 10922 * MIB;
+        let air_8g_ram = 8191 * MIB;
+        // 8 GB Mac under Wine/D3DMetal: clamp inflated DXGI VRAM so auto budget kicks in.
+        assert_eq!(effective_physical_vram(d3dmetal_vram, true, air_8g_ram), air_8g_ram);
+        assert_eq!(auto_stream_budget(0, 1536 * MIB, air_8g_ram), (1536 * MIB / 3) & !0xFFFF);
+        // Native Windows or > 10 GiB Wine hosts keep DXGI physical memory unchanged.
+        assert_eq!(effective_physical_vram(d3dmetal_vram, false, air_8g_ram), d3dmetal_vram);
+        assert_eq!(effective_physical_vram(16 << 30, true, 16 << 30), 16 << 30);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

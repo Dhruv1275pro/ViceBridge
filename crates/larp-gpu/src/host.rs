@@ -14353,6 +14353,27 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// Installed physical RAM in bytes (0 if unavailable).
+pub(crate) fn physical_ram_bytes() -> u64 {
+    static RAM: OnceLock<u64> = OnceLock::new();
+    *RAM.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut mem = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        // SAFETY: `dwLength` is initialized to the struct's exact size.
+        if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 { mem.ullTotalPhys } else { 0 }
+    })
+}
+
+/// Whether the host runs under Wine with at most 10 GiB of installed physical RAM
+/// (such as 8 GB Apple Silicon Macs where DXGI VRAM and pagefile limits overstate headroom).
+pub(crate) fn is_low_ram_wine() -> bool {
+    let ram = physical_ram_bytes();
+    on_wine() && ram > 0 && ram <= (10 << 30)
+}
+
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();

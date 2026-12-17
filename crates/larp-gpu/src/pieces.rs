@@ -124,8 +124,6 @@ pub(crate) const LARGE: u64 = 256 << 20;
 const TAIL: u64 = 1 << 20;
 /// A piece's alignment and unit.
 const UNIT: u64 = 256;
-/// The units of a large buffer pieces may take.
-const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
 /// The bytes of a large buffer that get their memory together: large enough
@@ -243,11 +241,29 @@ impl Piece {
     }
 }
 
+/// The host's buffer size and own-buffer threshold `(large_bytes, own_bytes)` for packed pieces:
+/// full [`LARGE`] when hardware tiled resources back it, else 16 MiB (<= 10 GiB Wine) or 32 MiB
+/// so `tier < 2` hosts (e.g. D3DMetal) do not commit 256 MiB per partially used geometry slot.
+fn large_shape(sparse_supported: bool, low_ram_wine: bool) -> (u64, u64) {
+    if sparse_supported {
+        return (LARGE, OWN);
+    }
+    let size = if low_ram_wine { 16 << 20 } else { 32 << 20 };
+    (size, size / 2)
+}
+
+/// Upload ring chunk bytes and in-flight upload limit `(upload_bytes, most_bytes)`.
+fn upload_shape(low_ram_wine: bool) -> (u64, u64) {
+    if low_ram_wine { (8 << 20, 64 << 20) } else { (UPLOAD, MOST) }
+}
+
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
+    /// Allocatable units in this buffer when `free` is `Some`.
+    units: u32,
     /// A large buffer's free units: first unit → units, apart.
     free: Option<BTreeMap<u32, u32>>,
     /// A large buffer that is a reserved one: its memory follows its
@@ -348,11 +364,29 @@ impl State {
         found
     }
 
+    /// Removes `slot` from `self.buffers`, releases its slot range & shadow mapping,
+    /// and returns a `SettledDrop::Buffer` to drop after releasing `STATE`.
+    fn retire_slot(&mut self, slot: u32) -> Option<SettledDrop> {
+        let b = self.buffers.remove(&slot)?;
+        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        for s in slot..slot + b.slots {
+            self.taken[s as usize] = false;
+            if let Some(e) = shadows.get_mut(s as usize) {
+                *e = None;
+            }
+        }
+        // Views staged there answer no more.
+        let start = slot_address(slot);
+        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+        Some(SettledDrop::Buffer(b))
+    }
+
     /// What waited for submissions that have now finished is free again.
     /// Returns detached buffers/spans so the caller drops them outside `STATE`.
     fn settle(&mut self) -> Vec<SettledDrop> {
         let finished = crate::host::submissions().1;
         let mut dropped = Vec::new();
+        let mut returned_slots = Vec::new();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
             let Some((_, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
@@ -360,27 +394,37 @@ impl State {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         give(free, first, n);
+                        returned_slots.push(slot);
                     }
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
                     }
                 }
                 Rest::Own(slot) => {
-                    if let Some(b) = self.buffers.remove(&slot) {
-                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-                        for s in slot..slot + b.slots {
-                            self.taken[s as usize] = false;
-                            if let Some(e) = shadows.get_mut(s as usize) {
-                                *e = None;
-                            }
-                        }
-                        // Views staged there answer no more.
-                        let start = slot_address(slot);
-                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+                    if let Some(buf_drop) = self.retire_slot(slot) {
                         // Lists not yet run that still hold the host copy
                         // keep the buffer; drop outside `STATE`.
-                        dropped.push(SettledDrop::Buffer(b));
+                        dropped.push(buf_drop);
                     }
+                }
+            }
+        }
+        // On non-sparse tier-0 hosts (`b.sparse.is_none()`), whole committed buffers
+        // otherwise stay allocated forever after their pieces free up. Retire completely
+        // empty ones while keeping at least one packed buffer warm.
+        for slot in returned_slots {
+            let retire = self.buffers.get(&slot).is_some_and(|b| {
+                b.sparse.is_none()
+                    && b.units > 0
+                    && b.free.as_ref().is_some_and(|f| f.len() == 1 && f.get(&0) == Some(&b.units))
+                    && self.buffers.iter().any(|(&other, ob)| other != slot && ob.free.is_some())
+                    && !self.copies.iter().any(|c| {
+                        windows::core::Interface::as_raw(&c.to) == windows::core::Interface::as_raw(&b.resource)
+                    })
+            });
+            if retire {
+                if let Some(buf_drop) = self.retire_slot(slot) {
+                    dropped.push(buf_drop);
                 }
             }
         }
@@ -455,8 +499,9 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        let units = if large { ((size.saturating_sub(TAIL)) / UNIT).max(1) as u32 } else { 0 };
+        let free = large.then(|| BTreeMap::from([(0, units)]));
+        self.buffers.insert(slot, Buffer { resource, slots, units, free, sparse });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -471,7 +516,9 @@ impl State {
     /// it holds of a reserved buffer. `None` too (counted with no buffer)
     /// where the card has no memory for a chunk it needs.
     fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
-        if len > OWN {
+        let sparse_supported = crate::host::host().is_some_and(|h| crate::sparse::geometry_supported(&h.device));
+        let (large_bytes, own_bytes) = large_shape(sparse_supported, crate::host::is_low_ram_wine());
+        if len > own_bytes {
             let size = (len + TAIL).next_multiple_of(1 << 16);
             let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
             return Some((slot, 0, None));
@@ -488,7 +535,7 @@ impl State {
         let (slot, first) = match found {
             Some(found) => found,
             None => {
-                let slot = self.new_buffer(1, LARGE, true)?;
+                let slot = self.new_buffer(1, large_bytes, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
                 (slot, take_units(free, n)?)
             }
@@ -549,8 +596,9 @@ impl State {
                 _ => Err(Want::Own(len)),
             };
         }
+        let (upload_bytes, _) = upload_shape(crate::host::is_low_ram_wine());
         let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
+        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > upload_bytes) {
             match made {
                 Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
                 _ => return Err(Want::Upload),
@@ -593,7 +641,8 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
+            let (upload_bytes, _) = upload_shape(crate::host::is_low_ram_wine());
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, upload_bytes)?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
             Made::Upload(Upload { buffer, data, used: 0 })
         }
@@ -829,8 +878,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
+    let (_, most_bytes) = upload_shape(crate::host::is_low_ram_wine());
     let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
+    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > most_bytes);
     if busy(&g) {
         add(WAITS, 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -1548,5 +1598,20 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_shape_shrinks_tier0_whole_buffers_without_changing_sparse() {
+        assert_eq!(large_shape(true, false), (LARGE, OWN));
+        assert_eq!(large_shape(true, true), (LARGE, OWN));
+        assert_eq!(large_shape(false, false), (32 << 20, 16 << 20));
+        assert_eq!(large_shape(false, true), (16 << 20, 8 << 20));
+        assert_eq!(upload_shape(false), (UPLOAD, MOST));
+        assert_eq!(upload_shape(true), (8 << 20, 64 << 20));
     }
 }

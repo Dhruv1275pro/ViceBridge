@@ -433,10 +433,11 @@ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
-fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
+fn keep_drawn_pipelines_for(value: Option<&str>, low_ram_wine: bool) -> bool {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        None => !low_ram_wine,
+    }
 }
 
 fn keep_drawn_pipelines_enabled() -> bool {
@@ -445,7 +446,11 @@ fn keep_drawn_pipelines_enabled() -> bool {
         // The same reading as the preload run's own check (`preload_asked`),
         // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
         let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        !preload
+            && keep_drawn_pipelines_for(
+                std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref(),
+                crate::host::is_low_ram_wine(),
+            )
     })
 }
 
@@ -492,8 +497,24 @@ fn commit_pause_next(paused: bool, headroom: u64) -> bool {
     if paused { headroom < COMMIT_RESUME_BYTES } else { headroom < COMMIT_PAUSE_BYTES }
 }
 
+fn commit_guard_low(used: u64, headroom: u64, low_ram_wine: bool, ram_bytes: u64) -> bool {
+    // On Wine + macOS, SSD swap expands CommitLimit (e.g. 13-14 GiB on an 8 GiB Mac),
+    // hiding physical RAM exhaustion from a pure CommitLimit headroom check.
+    headroom < DRAWN_LOW_COMMIT_HEADROOM_BYTES
+        || (low_ram_wine && ram_bytes > 0 && used >= ram_bytes * 3 / 4)
+}
+
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
+}
+
+fn system_commit_low(commit: &SystemCommit) -> bool {
+    commit_guard_low(
+        commit.used,
+        commit.headroom(),
+        crate::host::is_low_ram_wine(),
+        crate::host::physical_ram_bytes(),
+    )
 }
 
 fn refresh_drawn_commit_guard() {
@@ -501,7 +522,7 @@ fn refresh_drawn_commit_guard() {
         return;
     }
     if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
+        && system_commit_low(&commit)
     {
         DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
@@ -510,7 +531,7 @@ fn refresh_drawn_commit_guard() {
                 limit_mib = commit.limit >> 20,
                 headroom_mib = commit.headroom() >> 20,
                 floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+                "pipelines: commit headroom is low (or Wine commit neared physical RAM); pausing drawn-pipeline and quad mask variant retention to avoid OOM"
             );
         }
     }
@@ -1721,7 +1742,7 @@ fn progress() {
                         }
                         commit_warning_active = low;
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
+                    if keep_drawn_pipelines_enabled() && system_commit_low(&commit) {
                         refresh_drawn_commit_guard();
                     }
                 }
@@ -2102,17 +2123,8 @@ fn resolved_worker_counts(on_wine: bool, ram_gib: Option<u64>, asked: Option<usi
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
 pub(super) fn total_ram_gib() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut mem = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..unsafe { std::mem::zeroed() }
-    };
-    // SAFETY: `dwLength` is initialized to the struct's exact size.
-    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
-        Some(mem.ullTotalPhys >> 30)
-    } else {
-        None
-    }
+    let bytes = crate::host::physical_ram_bytes();
+    (bytes > 0).then_some(bytes >> 30)
 }
 
 /// Default pipeline compiler worker count: scaled to CPU threads AND capped by
@@ -3006,18 +3018,28 @@ mod tests {
 
     #[test]
     fn drawn_pipeline_residency_defaults_on_with_opt_out_and_commit_guard() {
-        assert!(parse_keep_drawn_pipelines(None));
-        assert!(parse_keep_drawn_pipelines(Some("")));
-        assert!(parse_keep_drawn_pipelines(Some("1")));
-        assert!(parse_keep_drawn_pipelines(Some("on")));
-        assert!(!parse_keep_drawn_pipelines(Some("0")));
-        assert!(!parse_keep_drawn_pipelines(Some("off")));
-        assert!(!parse_keep_drawn_pipelines(Some("FALSE")));
-        assert!(!parse_keep_drawn_pipelines(Some(" no ")));
+        assert!(keep_drawn_pipelines_for(None, false));
+        assert!(keep_drawn_pipelines_for(Some(""), false));
+        assert!(keep_drawn_pipelines_for(Some("1"), false));
+        assert!(keep_drawn_pipelines_for(Some("on"), false));
+        assert!(!keep_drawn_pipelines_for(Some("0"), false));
+        assert!(!keep_drawn_pipelines_for(Some("off"), false));
+        assert!(!keep_drawn_pipelines_for(Some("FALSE"), false));
+        assert!(!keep_drawn_pipelines_for(Some(" no "), false));
+
+        // Low-RAM Wine hosts skip speculative pre-retention unless explicitly opted in.
+        assert!(!keep_drawn_pipelines_for(None, true));
+        assert!(!keep_drawn_pipelines_for(Some(""), true));
+        assert!(keep_drawn_pipelines_for(Some("1"), true));
 
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+
+        // Swap-inflated CommitLimit still triggers commit guard once Wine commit reaches 75% of 8 GiB RAM.
+        assert!(commit_guard_low(6 << 30, 8 << 30, true, 8 << 30));
+        assert!(!commit_guard_low(5 << 30, 9 << 30, true, 8 << 30));
+        assert!(!commit_guard_low(6 << 30, 8 << 30, false, 8 << 30));
     }
 
     #[test]
