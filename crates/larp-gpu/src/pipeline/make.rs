@@ -839,10 +839,17 @@ fn pipeline_wait_budget() -> Option<Duration> {
 /// pipeline is rare (18 first drops in all of it) and costs one load or
 /// compile (a tenth of a second mostly; graphics ones are made on the
 /// waiting thread), so it is waited for too.
+fn waits_for_all_for(heartbeat: usize, low_ram_wine: bool) -> bool {
+    // On <= 10 GiB Wine/D3DMetal hosts, boundless per-frame waits stall single
+    // command buffers past macOS Metal's GPU watchdog timeout (92s+ -> Code=2).
+    // Falling back to bounded `wait` + `wait_lasting` keeps Metal responsive.
+    heartbeat != 0 && !low_ram_wine
+}
+
 fn waits_for_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
+        let on = waits_for_all_for(HEARTBEAT.load(Ordering::Relaxed), crate::host::is_low_ram_wine());
         tracing::info!(
             on,
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
@@ -3006,6 +3013,13 @@ mod tests {
         assert_eq!(resolved_worker_counts(true, Some(7), Some(2), 4), (2, 2));
         assert_eq!(resolved_worker_counts(false, Some(7), None, 4), (3, 4));
         assert_eq!(resolved_worker_counts(true, Some(31), None, 12), (9, 12));
+    }
+
+    #[test]
+    fn low_ram_wine_uses_bounded_pipeline_waits_to_avoid_metal_timeout() {
+        assert!(!waits_for_all_for(0, false));
+        assert!(waits_for_all_for(0x1234, false));
+        assert!(!waits_for_all_for(0x1234, true));
     }
 
     #[test]
