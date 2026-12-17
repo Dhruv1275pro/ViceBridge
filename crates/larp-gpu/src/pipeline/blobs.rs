@@ -694,19 +694,34 @@ fn should_serialize_compiles(on_wine: bool, ram_gib: Option<u64>, preload_thread
     on_wine && (ram_gib.is_some_and(|gb| gb <= 12) || preload_threads.is_some_and(|v| v.trim() == "1"))
 }
 
-/// Serializes host `Create*PipelineState` calls when [`should_serialize_compiles`] holds.
-fn compile_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+static COMPILE_GATE: Mutex<()> = Mutex::new(());
+
+fn serialize_compiles() -> bool {
     static SERIALIZE: OnceLock<bool> = OnceLock::new();
-    static GATE: Mutex<()> = Mutex::new(());
-    let serialize = *SERIALIZE.get_or_init(|| {
+    *SERIALIZE.get_or_init(|| {
         let env = std::env::var("LARP_PRELOAD_THREADS").ok();
         let on = should_serialize_compiles(crate::host::on_wine(), super::make::total_ram_gib(), env.as_deref());
         if on {
             tracing::info!("pipeline blobs: serializing driver pipeline compiles on low-memory Wine host");
         }
         on
-    });
-    serialize.then(|| GATE.lock().unwrap_or_else(|e| e.into_inner()))
+    })
+}
+
+/// Serializes host `Create*PipelineState` calls when [`should_serialize_compiles`] holds.
+fn compile_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+    serialize_compiles().then(|| COMPILE_GATE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Whether another thread currently holds the serialized driver compile gate.
+pub(crate) fn compile_busy() -> bool {
+    if !serialize_compiles() {
+        return false;
+    }
+    let Err(err) = COMPILE_GATE.try_lock() else {
+        return false;
+    };
+    matches!(err, std::sync::TryLockError::WouldBlock)
 }
 
 fn pipeline_in<T>(

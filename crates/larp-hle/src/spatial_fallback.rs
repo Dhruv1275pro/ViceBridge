@@ -27,7 +27,9 @@
 
 use std::cmp::Reverse;
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Signature of the title's spatial audio initializer (`0x1E7_F580` on 1.0.2.1).
 ///
@@ -189,6 +191,7 @@ unsafe extern "system" fn hook_spatial_init(
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
+        note_recovery_success();
         // Said each time (the start, and each change of playback device): a
         // report of missing sounds otherwise cannot tell this path from the
         // fallback below (#3794).
@@ -207,12 +210,16 @@ unsafe extern "system" fn hook_spatial_init(
     // Failure path: guard against any panic unwinding across the FFI boundary.
     #[cfg(windows)]
     {
+        if !should_attempt_recovery(device_changed != 0) {
+            return 0;
+        }
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: inside the title's audio init call with valid arguments.
             unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
         })) {
             Ok(recovered) => recovered,
             Err(_) => {
+                note_recovery_failed();
                 tracing::warn!("audio: panic during spatial audio fallback recovery");
                 0
             }
@@ -222,6 +229,106 @@ unsafe extern "system" fn hook_spatial_init(
     {
         0
     }
+}
+
+const RECOVERY_COOLDOWN: Duration = Duration::from_secs(10);
+
+type FailureSignature = (Option<String>, &'static str, Option<u32>, u32);
+
+/// Cooldown + log-deduplication state for failed spatial audio probes so 10 Hz
+/// title polling under Wine/CoreAudio does not hammer COM or flood logs.
+#[derive(Debug, Default)]
+struct RecoveryGate {
+    last_failed_at: Option<Instant>,
+    last_warned: Option<FailureSignature>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl RecoveryGate {
+    fn should_attempt(&self, now: Instant, device_changed: bool) -> bool {
+        if device_changed {
+            return true;
+        }
+        match self.last_failed_at {
+            None => true,
+            Some(at) => now.saturating_duration_since(at) >= RECOVERY_COOLDOWN,
+        }
+    }
+
+    fn note_success(&mut self) {
+        self.last_failed_at = None;
+        self.last_warned = None;
+    }
+
+    fn note_failed(&mut self, now: Instant) {
+        self.last_failed_at = Some(now);
+    }
+
+    fn note_failure_signature(
+        &mut self,
+        now: Instant,
+        device_changed: bool,
+        endpoint_id: Option<&str>,
+        failing_step: &'static str,
+        hr: Option<u32>,
+        fmt_count: u32,
+    ) -> bool {
+        self.last_failed_at = Some(now);
+        let sig = (endpoint_id.map(str::to_owned), failing_step, hr, fmt_count);
+        let changed = self.last_warned.as_ref() != Some(&sig);
+        if changed || device_changed {
+            self.last_warned = Some(sig);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+static RECOVERY_GATE: Mutex<RecoveryGate> = Mutex::new(RecoveryGate {
+    last_failed_at: None,
+    last_warned: None,
+});
+
+fn note_recovery_success() {
+    RECOVERY_GATE.lock().unwrap_or_else(|e| e.into_inner()).note_success();
+}
+
+#[cfg(windows)]
+fn should_attempt_recovery(device_changed: bool) -> bool {
+    RECOVERY_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .should_attempt(Instant::now(), device_changed)
+}
+
+#[cfg(windows)]
+fn note_recovery_failed() {
+    RECOVERY_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_failed(Instant::now());
+}
+
+#[cfg(windows)]
+fn should_warn_failure(
+    device_changed: u32,
+    endpoint_id: Option<&str>,
+    failing_step: &'static str,
+    hr: Option<u32>,
+    fmt_count: u32,
+) -> bool {
+    RECOVERY_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_failure_signature(
+            Instant::now(),
+            device_changed != 0,
+            endpoint_id,
+            failing_step,
+            hr,
+            fmt_count,
+        )
 }
 
 /// Outcome of the read-only `ISpatialAudioClient` diagnostic probe.
@@ -286,7 +393,8 @@ mod win_probe {
 
     use super::{
         CandidateInfo, FORCE_STEREO_ADDR, SpatialInitFn, SpatialStep,
-        headphones_flag_for_form_factor, rank_fallback_candidates, retry_with_force_stereo,
+        headphones_flag_for_form_factor, note_recovery_failed, note_recovery_success,
+        rank_fallback_candidates, retry_with_force_stereo, should_warn_failure,
     };
 
     /// `PKEY_Device_FriendlyName`.
@@ -453,16 +561,33 @@ mod win_probe {
                 Some(code) => format!("0x{code:08x}"),
                 None => "unavailable".to_string(),
             };
-            tracing::warn!(
-                endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
-                endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
-                form_factor = ?probe.form_factor,
-                mix_format = %mix_desc,
+            let should_warn = should_warn_failure(
+                device_changed,
+                probe.id.as_deref(),
                 failing_step,
-                hresult = %hr_desc,
-                spatial_formats = fmt_count,
-                "audio: spatial init failed on default endpoint"
+                hr,
+                fmt_count,
             );
+            if should_warn {
+                tracing::warn!(
+                    endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
+                    endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
+                    form_factor = ?probe.form_factor,
+                    mix_format = %mix_desc,
+                    failing_step,
+                    hresult = %hr_desc,
+                    spatial_formats = fmt_count,
+                    "audio: spatial init failed on default endpoint"
+                );
+            } else {
+                tracing::debug!(
+                    endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
+                    endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
+                    failing_step,
+                    hresult = %hr_desc,
+                    "audio: spatial init still unsupported on default endpoint"
+                );
+            }
 
             // (b) Same-device stereo retry if ISpatialAudioClient itself works.
             if probe.spatial.ready() {
@@ -472,6 +597,7 @@ mod win_probe {
                     })
                 };
                 if ret & 0xFF != 0 {
+                    note_recovery_success();
                     tracing::info!(
                         endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
                         "audio: recovered spatial audio on default endpoint with force_stereo=1"
@@ -481,7 +607,7 @@ mod win_probe {
             }
 
             failed_id = probe.id;
-        } else {
+        } else if should_warn_failure(device_changed, None, "<null IMMDevice>", None, 0) {
             tracing::warn!("audio: spatial init failed with null IMMDevice");
         }
 
@@ -489,13 +615,23 @@ mod win_probe {
         let Ok(enumerator) = (unsafe {
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
         }) else {
-            tracing::warn!("audio: spatial fallback could not create IMMDeviceEnumerator");
+            if should_warn_failure(
+                device_changed,
+                failed_id.as_deref(),
+                "CoCreateInstance(IMMDeviceEnumerator)",
+                None,
+                0,
+            ) {
+                tracing::warn!("audio: spatial fallback could not create IMMDeviceEnumerator");
+            }
             return 0;
         };
         let Ok(collection) =
             (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) })
         else {
-            tracing::warn!("audio: spatial fallback could not enumerate active render endpoints");
+            if should_warn_failure(device_changed, failed_id.as_deref(), "EnumAudioEndpoints", None, 0) {
+                tracing::warn!("audio: spatial fallback could not enumerate active render endpoints");
+            }
             return 0;
         };
         let count = unsafe { collection.GetCount() }.unwrap_or(0);
@@ -538,6 +674,7 @@ mod win_probe {
             // title retains it, COM AddRef owns its reference.
             let ret = unsafe { orig(this, raw, fallback_headphones, device_changed, config) };
             if ret & 0xFF != 0 {
+                note_recovery_success();
                 tracing::info!(
                     endpoint = info.friendly_name.as_deref().unwrap_or("<unknown>"),
                     endpoint_id = info.id.as_deref().unwrap_or("<unknown>"),
@@ -553,6 +690,7 @@ mod win_probe {
                 })
             };
             if stereo_ret & 0xFF != 0 {
+                note_recovery_success();
                 tracing::info!(
                     endpoint = info.friendly_name.as_deref().unwrap_or("<unknown>"),
                     endpoint_id = info.id.as_deref().unwrap_or("<unknown>"),
@@ -564,6 +702,7 @@ mod win_probe {
             }
         }
 
+        note_recovery_failed();
         0
     }
 }
@@ -702,5 +841,63 @@ mod tests {
         assert!(step.contains("unavailable"));
         assert!(SpatialStep::PostFormatStage { format_count: 4 }.ready());
         assert!(!SpatialStep::EmptyFormats.ready());
+    }
+
+    #[test]
+    fn recovery_gate_applies_cooldown_and_dedupes_identical_warnings() {
+        let t0 = Instant::now();
+        let mut gate = RecoveryGate::default();
+        assert!(gate.should_attempt(t0, false));
+
+        // First failure logs a warning and starts cooldown.
+        assert!(gate.note_failure_signature(
+            t0,
+            false,
+            Some("{speaker}"),
+            "ISpatialAudioClient::IsAudioObjectFormatSupported",
+            Some(0x8000_4001),
+            0,
+        ));
+        assert!(!gate.should_attempt(t0 + Duration::from_secs(1), false));
+        assert!(gate.should_attempt(t0 + Duration::from_secs(1), true));
+        assert!(gate.should_attempt(t0 + RECOVERY_COOLDOWN, false));
+
+        // Same signature after cooldown suppresses duplicate warning unless device changed.
+        assert!(!gate.note_failure_signature(
+            t0 + RECOVERY_COOLDOWN,
+            false,
+            Some("{speaker}"),
+            "ISpatialAudioClient::IsAudioObjectFormatSupported",
+            Some(0x8000_4001),
+            0,
+        ));
+        assert!(gate.note_failure_signature(
+            t0 + RECOVERY_COOLDOWN + Duration::from_secs(1),
+            true,
+            Some("{speaker}"),
+            "ISpatialAudioClient::IsAudioObjectFormatSupported",
+            Some(0x8000_4001),
+            0,
+        ));
+
+        // Different endpoint/error or post-success recovery resets suppression.
+        assert!(gate.note_failure_signature(
+            t0 + RECOVERY_COOLDOWN * 2,
+            false,
+            Some("{headset}"),
+            "Activate(ISpatialAudioClient)",
+            Some(0x8889_0008),
+            0,
+        ));
+        gate.note_success();
+        assert!(gate.should_attempt(t0 + RECOVERY_COOLDOWN * 2, false));
+        assert!(gate.note_failure_signature(
+            t0 + RECOVERY_COOLDOWN * 2,
+            false,
+            Some("{headset}"),
+            "Activate(ISpatialAudioClient)",
+            Some(0x8889_0008),
+            0,
+        ));
     }
 }

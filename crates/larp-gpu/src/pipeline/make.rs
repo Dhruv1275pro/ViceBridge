@@ -69,6 +69,10 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Already pushed to the front of `Queue::requested` during its current
+    /// queued lifetime so repeated dropped draws do not flood `requested` with
+    /// duplicate clones.
+    bumped: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -105,6 +109,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            bumped: AtomicBool::new(false),
             base: None,
         }
     }
@@ -126,6 +131,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            bumped: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -290,6 +296,7 @@ impl Pending {
             return false;
         }
         self.warmed.store(true, Ordering::Relaxed);
+        self.bumped.store(false, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         true
     }
@@ -852,13 +859,77 @@ fn waits_for_all() -> bool {
     })
 }
 
+const LOW_RAM_WINE_FRAME_WAIT: Duration = Duration::from_secs(4);
+
 /// On <= 10 GiB Wine/D3DMetal hosts, cap cumulative per-frame `wait_for` stalls in
-/// play to 12 s so rendering threads still help compile PSOs (unlike a tiny 500 ms
-/// budget that drops all draws) while still presenting periodically before macOS
-/// Metal's GPU watchdog timeout (92 s -> `Code=2`).
+/// play to 4 s so rendering threads still help compile PSOs (with at most one inline
+/// compile at a time) while presenting smoothly without queuing behind the compiler lock.
 fn frame_wait_budget_exceeded(elapsed: Duration, low_ram_wine: bool, holding: bool) -> bool {
-    const LOW_RAM_WINE_FRAME_WAIT: Duration = Duration::from_secs(12);
     low_ram_wine && !holding && elapsed >= LOW_RAM_WINE_FRAME_WAIT
+}
+
+/// Condvar wait step in [`wait_for`]: wakes at 1 s intervals normally, or right when
+/// the remaining low-RAM Wine frame wait budget expires.
+fn wait_slice(elapsed: Duration, low_ram_wine: bool, holding: bool) -> Duration {
+    if low_ram_wine && !holding {
+        LOW_RAM_WINE_FRAME_WAIT
+            .saturating_sub(elapsed)
+            .min(Duration::from_secs(1))
+            .max(Duration::from_millis(1))
+    } else {
+        Duration::from_secs(1)
+    }
+}
+
+/// Whether a title thread should compile a claimed pipeline inline right now.
+/// Outside low-RAM Wine in play, preserves the unconstrained `claim -> make_here` path;
+/// on low-RAM Wine in play, allows at most one inline compile and avoids stacking behind
+/// a background worker that already holds the serialized driver compiler.
+fn can_compile_here_now(low_ram_wine: bool, holding: bool, here_busy: bool, compile_busy: bool) -> bool {
+    if !(low_ram_wine && !holding) {
+        return true;
+    }
+    !here_busy && !compile_busy
+}
+
+static HERE_COMPILING: AtomicBool = AtomicBool::new(false);
+
+struct HereCompileGuard(bool);
+
+impl HereCompileGuard {
+    fn try_enter(low_ram_wine: bool, holding: bool) -> Option<Self> {
+        if !(low_ram_wine && !holding) {
+            return Some(Self(false));
+        }
+        let here_busy = HERE_COMPILING.load(Ordering::Acquire);
+        if !can_compile_here_now(true, false, here_busy, super::blobs::compile_busy()) {
+            return None;
+        }
+        if HERE_COMPILING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            if super::blobs::compile_busy() {
+                HERE_COMPILING.store(false, Ordering::Release);
+                return None;
+            }
+            Some(Self(true))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for HereCompileGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            HERE_COMPILING.store(false, Ordering::Release);
+            let (_lock, done) = &DONE;
+            done.notify_all();
+        }
+    }
+}
+
+fn try_claim_here(p: &Pending, low_ram_wine: bool, holding: bool) -> Option<HereCompileGuard> {
+    let guard = HereCompileGuard::try_enter(low_ram_wine, holding)?;
+    claim(p).then_some(guard)
 }
 
 fn frame_wait_elapsed(frame: u64) -> Duration {
@@ -975,23 +1046,49 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let here = claim(p);
-    if here {
+    let holding = holding_input();
+    let mut here = false;
+    if let Some(_here_guard) = try_claim_here(p, low_ram_wine, holding) {
+        here = true;
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
-        let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        if low_ram_wine && !holding {
+            bump(p);
+        }
+        let mut wait_noted = Some(crate::stall::doing(crate::stall::Doing::PipelineWait, frame));
         // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
         // its maker under the same lock): it runs below normal, this thread
         // does not, so it is raised for as long as it makes it.
         boost_maker(p);
-        let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none()
-            && !frame_wait_budget_exceeded(started.elapsed(), low_ram_wine, holding_input())
-        {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+        loop {
+            if p.made.get().is_some() {
+                break;
+            }
+            let holding_now = holding_input();
+            let elapsed = frame_wait_elapsed(frame);
+            if frame_wait_budget_exceeded(elapsed, low_ram_wine, holding_now) {
+                bump(p);
+                break;
+            }
+            if low_ram_wine && !holding_now {
+                if let Some(_here_guard) = try_claim_here(p, true, false) {
+                    drop(wait_noted.take());
+                    here = true;
+                    let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
+                    make_here(p);
+                    break;
+                }
+            }
+            let slice = wait_slice(elapsed, low_ram_wine, holding_now);
+            let (lock, done) = &DONE;
+            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if p.made.get().is_some() {
+                break;
+            }
+            let held = done.wait_timeout(held, slice).unwrap_or_else(|e| e.into_inner()).0;
+            drop(held);
             if started.elapsed() >= said {
                 said *= 2;
                 tracing::warn!(
@@ -1199,13 +1296,21 @@ static FEEDS: AtomicU64 = AtomicU64::new(0);
 ///   quarter of any long stretch.
 const LASTING_BANK: Duration = Duration::from_secs(8);
 
+/// Puts `p`, asked for and not taken by a worker yet, at the front of `queue.requested`
+/// once per queued lifetime.
+fn bump_in(queue: &mut Queue, p: &Arc<Pending>) -> bool {
+    if p.queue_state.load(Ordering::Relaxed) == REQUESTED && !p.bumped.swap(true, Ordering::Relaxed) {
+        // The entry further back is passed over once a worker has taken it.
+        queue.requested.push_front(p.clone());
+        return true;
+    }
+    false
+}
+
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
-    }
+    bump_in(&mut queue, p);
 }
 
 /// A draw or dispatch keeps what it would write when its pipeline is still
@@ -3037,10 +3142,39 @@ mod tests {
 
     #[test]
     fn low_ram_wine_bounds_single_frame_wait_for_without_dropping_normal_draws() {
-        assert!(!frame_wait_budget_exceeded(Duration::from_secs(11), true, false));
-        assert!(frame_wait_budget_exceeded(Duration::from_secs(12), true, false));
+        assert!(!frame_wait_budget_exceeded(Duration::from_secs(3), true, false));
+        assert!(frame_wait_budget_exceeded(Duration::from_secs(4), true, false));
         assert!(!frame_wait_budget_exceeded(Duration::from_secs(30), false, false));
         assert!(!frame_wait_budget_exceeded(Duration::from_secs(30), true, true));
+
+        assert_eq!(wait_slice(Duration::from_millis(3750), true, false), Duration::from_millis(250));
+        assert_eq!(wait_slice(Duration::from_millis(500), true, false), Duration::from_secs(1));
+        assert_eq!(wait_slice(Duration::from_millis(5000), false, false), Duration::from_secs(1));
+
+        assert!(can_compile_here_now(false, false, true, true));
+        assert!(can_compile_here_now(true, true, true, true));
+        assert!(can_compile_here_now(true, false, false, false));
+        assert!(!can_compile_here_now(true, false, true, false));
+        assert!(!can_compile_here_now(true, false, false, true));
+    }
+
+    #[test]
+    fn bump_is_idempotent_while_requested_until_released() {
+        let mut queue = Queue::new();
+        let p = pending("pixel", "bump-once");
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        let initial = queue.requested.len();
+
+        assert!(bump_in(&mut queue, &p));
+        assert_eq!(queue.requested.len(), initial + 1);
+        assert!(!bump_in(&mut queue, &p));
+        assert_eq!(queue.requested.len(), initial + 1);
+
+        // Once released back to NOT_QUEUED and re-requested, bumping works once again.
+        assert!(p.release_if_unasked(false));
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        assert!(bump_in(&mut queue, &p));
+        assert_eq!(queue.requested.len(), initial + 2);
     }
 
     #[test]

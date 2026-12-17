@@ -5427,6 +5427,21 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
 const LATE_MOST: usize = 256;
+const LOW_RAM_WINE_LATE_LISTS: usize = 48;
+const LOW_RAM_WINE_LATE_FLIGHTS: usize = 4;
+
+/// Maximum queued flights allowed ahead of the card (`(host_lists, active_runs)`).
+fn late_limits(low_ram_wine: bool) -> (usize, usize) {
+    if low_ram_wine {
+        (LOW_RAM_WINE_LATE_LISTS, LOW_RAM_WINE_LATE_FLIGHTS)
+    } else {
+        (LATE_MOST, usize::MAX)
+    }
+}
+
+fn line_congested(lists: usize, flights: usize, max_lists: usize, max_flights: usize) -> bool {
+    lists >= max_lists || (max_flights != usize::MAX && flights >= max_flights)
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -6045,6 +6060,15 @@ impl Line {
         }
         self.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
         true
+    }
+
+    fn congested(&self, max_lists: usize, max_flights: usize) -> bool {
+        let flights = if max_flights == usize::MAX {
+            0
+        } else {
+            self.line.iter().filter(|item| matches!(item, Late::Run(_))).count()
+        };
+        line_congested(self.lists, flights, max_lists, max_flights)
     }
 }
 
@@ -7145,6 +7169,18 @@ mod late_signal_tests {
         line.line.clear();
         assert_eq!(refs(f3), 1);
         assert_eq!(release_com(f3), 0);
+    }
+
+    #[test]
+    fn low_ram_wine_bounds_queued_lists_and_flights() {
+        assert_eq!(super::late_limits(false), (super::LATE_MOST, usize::MAX));
+        assert_eq!(super::late_limits(true), (48, 4));
+
+        assert!(!super::line_congested(255, 100, super::LATE_MOST, usize::MAX));
+        assert!(super::line_congested(256, 1, super::LATE_MOST, usize::MAX));
+        assert!(!super::line_congested(47, 3, 48, 4));
+        assert!(super::line_congested(48, 1, 48, 4));
+        assert!(super::line_congested(12, 4, 48, 4));
     }
 }
 
@@ -10851,63 +10887,70 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        let (max_lists, max_flights) = late_limits(is_low_ram_wine());
         let most = {
             let mut line = line();
-            let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
-            *flying += order.len();
-            items.push(Late::Run(Flight {
-                number: sent.number,
-                queue: sent.queue,
-                fence: sent.fence,
-                lists,
-                order,
-                card: sent.card,
-                back: sent.back,
-                closed: sent.closed,
-                backs: sent.backs,
-                touch: sent.touch,
-                layers: sent.layers,
-                sent_at: sent.sent_at,
-            }));
-            items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            {
+                let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
+                join_ranges(
+                    written,
+                    sent.back
+                        .iter()
+                        .flat_map(|(_, ranges)| ranges.iter().copied())
+                        .chain(sent.backs.iter().copied())
+                        .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
+                );
+                join_copy_ranges(
+                    by_copy,
+                    sent.back
+                        .iter()
+                        .flat_map(|(shadow, ranges)| {
+                            let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                            ranges.iter().map(move |&(a, b)| (owner, a, b))
+                        })
+                        .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
+                        .chain(closed_in_line(&sent.closed)),
+                );
+                in_air_changed(written, by_copy);
+                *flying += order.len();
+                items.push(Late::Run(Flight {
+                    number: sent.number,
+                    queue: sent.queue,
+                    fence: sent.fence,
+                    lists,
+                    order,
+                    card: sent.card,
+                    back: sent.back,
+                    closed: sent.closed,
+                    backs: sent.backs,
+                    touch: sent.touch,
+                    layers: sent.layers,
+                    sent_at: sent.sent_at,
+                }));
+                items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
+            }
+            line.congested(max_lists, max_flights)
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
-        if most {
-            // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
-        } else {
-            LINE_MOVED.notify_one();
-        }
+        wait_if_late_congested(most, max_lists, max_flights);
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
         drop(submitted);
     }
 
-    /// Runs `list`, a closed list of frame generation's
+fn wait_if_late_congested(congested: bool, max_lists: usize, max_flights: usize) {
+    if congested {
+        // Until there are fewer, not until there are none.
+        relay_wait(WHY_MOST, |line| !line.congested(max_lists, max_flights));
+    } else {
+        LINE_MOVED.notify_one();
+    }
+}
+
+/// Runs `list`, a closed list of frame generation's
     /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
     /// it so far, and signals `fence` with `value` behind it. The list
     /// reads the texture the title presents and textures of the caller's
@@ -10960,7 +11003,9 @@ impl Host {
         let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
         working(was_working);
-        {
+        let low_ram_wine = is_low_ram_wine();
+        let (max_lists, max_flights) = late_limits(low_ram_wine);
+        let most = {
             let mut line = line();
             line.lists += 1;
             line.line.push(Late::Run(Flight {
@@ -10977,10 +11022,11 @@ impl Host {
                 layers,
                 sent_at,
             }));
-        }
+            low_ram_wine && line.congested(max_lists, max_flights)
+        };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
-        LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
+        wait_if_late_congested(most, max_lists, max_flights);
         drop(submitted);
         number
     }

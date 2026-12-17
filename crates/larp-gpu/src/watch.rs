@@ -63,6 +63,23 @@ pub(crate) fn kept() -> bool {
     KEPT.load(Ordering::Acquire)
 }
 
+fn is_write_watch_disabled_value(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| s.trim() == "0")
+}
+
+/// Whether fallback page-guard tracking on view memory is disabled via
+/// `LARP_WRITE_WATCH=0` (cached after first lookup).
+fn guards_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        is_write_watch_disabled_value(std::env::var("LARP_WRITE_WATCH").ok().as_deref())
+    })
+}
+
+fn known_view_if_enabled(first: usize) -> bool {
+    !guards_disabled() && known_view(&guards(), first)
+}
+
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
@@ -89,7 +106,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         .collect();
     // Known views would fail the asking of every run they are in: left to
     // `writes`, which guards them.
-    {
+    if !guards_disabled() {
         let g = guards();
         let before = pieces.len();
         pieces.retain(|p| !known_view(&g, p.0));
@@ -292,7 +309,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         &mut ahead,
         ranges,
         |first| {
-            if known_view(&guards(), first) {
+            if known_view_if_enabled(first) {
                 crate::vmcalls::spared();
                 true
             } else {
@@ -468,7 +485,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // A known view: the asking would fail.
-    let view = known_view(&guards(), first);
+    let view = known_view_if_enabled(first);
     if view {
         crate::vmcalls::spared();
     }
@@ -492,6 +509,9 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         calls::covered(first, last, start, end);
     }
     let guarded = if failed {
+        if guards_disabled() {
+            return None;
+        }
         count = 0;
         #[cfg(feature = "diagnostics")]
         let guarding = std::time::Instant::now();
@@ -790,9 +810,7 @@ fn missing_runs(set: &BTreeSet<usize>, first: usize, last: usize) -> Vec<(usize,
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
-    if std::env::var_os("LARP_WRITE_WATCH")
-        .is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "0"))
-    {
+    if guards_disabled() {
         return None;
     }
     let _zone = larp_tracy::zone_fine!("guards: guard a range");
@@ -2092,6 +2110,15 @@ mod tests {
             guarded_at: BTreeMap::new(),
             hot: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn write_watch_disable_flag_accepts_zero_with_whitespace() {
+        assert!(!is_write_watch_disabled_value(None));
+        assert!(!is_write_watch_disabled_value(Some("")));
+        assert!(!is_write_watch_disabled_value(Some("1")));
+        assert!(is_write_watch_disabled_value(Some("0")));
+        assert!(is_write_watch_disabled_value(Some(" 0 ")));
     }
 
     #[test]
