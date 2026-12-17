@@ -124,6 +124,18 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                             == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                 });
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                    if crate::host::safe_rt_fallback() {
+                        once!(
+                            from_bytes = bytes[0],
+                            to_bytes = bytes[1],
+                            alike,
+                            from_fmt = of_from.Format.0,
+                            to_fmt = of_to.Format.0,
+                            width = of_from.Width,
+                            height = of_from.Height,
+                            "alias copies: LARP_SAFE_RT_FALLBACK=1 skipped mismatched format-cast copy footprint"
+                        );
+                    }
                     return false;
                 }
                 let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {

@@ -2594,6 +2594,28 @@ pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
     asked.is_ok().then_some(options.BarycentricsSupported.as_bool())
 }
 
+/// Whether mesh shaders are forced off via `LARP_DISABLE_MESH_SHADERS=1`
+/// (e.g. on Apple Silicon / D3DMetal where Metal's 32 KiB total mesh memory
+/// limit rejects geometry shaders as no-ops).
+fn mesh_shaders_disabled() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = larp_core::switch::on("LARP_DISABLE_MESH_SHADERS");
+        if off {
+            tracing::warn!("host device: mesh shaders forced off (LARP_DISABLE_MESH_SHADERS=1)");
+        }
+        off
+    })
+}
+
+fn effective_mesh_shader_tier(tier: D3D12_MESH_SHADER_TIER, disabled: bool) -> D3D12_MESH_SHADER_TIER {
+    if disabled {
+        D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+    } else {
+        tier
+    }
+}
+
 /// Whether the device runs mesh shaders at shader model 6.6
 /// (`D3D12_OPTIONS7.MeshShaderTier` and `D3D12_FEATURE_SHADER_MODEL`), `None`
 /// if a required query fails.
@@ -2608,6 +2630,7 @@ pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
         )
     }
     .ok()?;
+    options.MeshShaderTier = effective_mesh_shader_tier(options.MeshShaderTier, mesh_shaders_disabled());
     if options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
         return Some(false);
     }
@@ -2695,7 +2718,11 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
 /// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
 fn require_shader_caps(device: &ID3D12Device) {
     let barycentrics = barycentrics_supported(device);
-    let mesh_shaders = mesh_shaders_supported(device);
+    let mesh_shaders = if mesh_shaders_disabled() {
+        Some(true)
+    } else {
+        mesh_shaders_supported(device)
+    };
     match required_shader_caps(barycentrics, mesh_shaders) {
         RequiredShaderCaps::Supported => {}
         RequiredShaderCaps::Unknown {
@@ -2728,6 +2755,23 @@ fn require_shader_caps(device: &ID3D12Device) {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn disable_mesh_shaders_overrides_reported_tier_to_not_supported() {
+    assert_eq!(
+        effective_mesh_shader_tier(D3D12_MESH_SHADER_TIER_1, false),
+        D3D12_MESH_SHADER_TIER_1
+    );
+    assert_eq!(
+        effective_mesh_shader_tier(D3D12_MESH_SHADER_TIER_1, true),
+        D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+    );
+    assert_eq!(
+        effective_mesh_shader_tier(D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, true),
+        D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+    );
 }
 
 #[cfg(test)]
@@ -16056,6 +16100,38 @@ mod meter_tests {
 /// `back` into `COPY_DEST` only when `overlay_shown` is true, and
 /// `to_present` returns `back` to `PRESENT` from `COPY_DEST` (when the
 /// overlay ran) or directly from `state` (otherwise).
+/// Opt-in legacy RT/aliasing safety fallback for Apple Silicon / D3DMetal
+/// (`LARP_SAFE_RT_FALLBACK=1`): emits explicit legacy aliasing barriers on
+/// pool-placed activations, clears newly activated render targets on
+/// `UNDEFINED -> RENDER_TARGET`, and clears the swapchain backbuffer before
+/// non-whole composite draws.
+pub(crate) fn safe_rt_fallback() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_SAFE_RT_FALLBACK");
+        if on {
+            tracing::warn!(
+                "host device: LARP_SAFE_RT_FALLBACK=1 enabled; enforcing legacy aliasing barriers and safe RT/backbuffer clears"
+            );
+        }
+        on
+    })
+}
+
+fn can_copy_whole_to_backbuffer(
+    src_width: u64,
+    src_height: u32,
+    src_format: DXGI_FORMAT,
+    dst_width: u32,
+    dst_height: u32,
+    dst_format: DXGI_FORMAT,
+) -> bool {
+    src_width == u64::from(dst_width)
+        && src_height == dst_height
+        && (src_format == dst_format
+            || crate::resource::family(src_format.0 as u32) == crate::resource::family(dst_format.0 as u32))
+}
+
 fn present_back_end_transitions(
     state: D3D12_RESOURCE_STATES,
     overlay_shown: bool,
@@ -16127,6 +16203,34 @@ mod present_back_transitions_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn safe_rt_backbuffer_copy_requires_matching_dimensions_and_family() {
+        assert!(can_copy_whole_to_backbuffer(
+            1280,
+            720,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            1280,
+            720,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        ));
+        assert!(!can_copy_whole_to_backbuffer(
+            1920,
+            1080,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            1280,
+            720,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        ));
+        assert!(!can_copy_whole_to_backbuffer(
+            1280,
+            720,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            1280,
+            720,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        ));
     }
 
     #[test]
@@ -17499,19 +17603,54 @@ impl Host {
             }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
-            let drawn = !whole || !over.is_empty();
+            let safe_rt = safe_rt_fallback();
+            let copy_whole = if whole && safe_rt {
+                let src_desc = texture.GetDesc();
+                let compatible = can_copy_whole_to_backbuffer(
+                    src_desc.Width,
+                    src_desc.Height,
+                    src_desc.Format,
+                    width,
+                    height,
+                    format,
+                );
+                if !compatible {
+                    static MISMATCH_SAID: std::sync::Once = std::sync::Once::new();
+                    MISMATCH_SAID.call_once(|| {
+                        tracing::warn!(
+                            src_width = src_desc.Width,
+                            src_height = src_desc.Height,
+                            src_format = src_desc.Format.0,
+                            dst_width = width,
+                            dst_height = height,
+                            dst_format = format.0,
+                            "present: LARP_SAFE_RT_FALLBACK=1 avoided CopyResource across mismatched backbuffer dimensions/format; drawing via planes pass"
+                        );
+                    });
+                }
+                compatible
+            } else {
+                whole
+            };
+            let drawn = !copy_whole || !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                list.ResourceBarrier(&[transition(&back, *state, next)]);
-                *state = next;
+                if *state != next {
+                    list.ResourceBarrier(&[transition(&back, *state, next)]);
+                    *state = next;
+                }
             };
-            if whole {
+            if copy_whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
+            } else if safe_rt {
+                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                let target = self.rtv(0, Some(&back), None);
+                list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !whole {
+                if !copy_whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                 }
                 for plane in &over {

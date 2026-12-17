@@ -184,15 +184,16 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const HOLD_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    match unsafe { resource.SetPrivateDataInterface(&HOLD_KEY, heap) } {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -200,6 +201,21 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
             false
         }
     }
+}
+
+/// Whether `resource` was placed in a shared alias heap via [`hold`].
+pub(crate) fn is_placed(resource: &ID3D12Resource) -> bool {
+    let mut size = std::mem::size_of::<*mut std::ffi::c_void>() as u32;
+    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `HOLD_KEY` was attached via `SetPrivateDataInterface`; if present,
+    // `GetPrivateData` populates `raw` with an `AddRef`'d interface pointer.
+    let ok = unsafe { resource.GetPrivateData(&HOLD_KEY, &mut size, Some((&raw mut raw).cast())) }.is_ok();
+    if ok && !raw.is_null() {
+        // SAFETY: `raw` is an owned `ID3D12Heap` COM pointer returned by `GetPrivateData`.
+        let _heap = unsafe { <ID3D12Heap as windows::core::Interface>::from_raw(raw) };
+        return true;
+    }
+    false
 }
 
 /// The description of a host buffer of `size` bytes, as

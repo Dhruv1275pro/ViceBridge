@@ -82,11 +82,13 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_BARRIER,
-    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_GLOBAL_BARRIER,
+    D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_READ,
+    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_GENERIC_READ,
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_DEST,
     D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE,
@@ -1062,6 +1064,44 @@ fn legacy_uav(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+fn legacy_aliasing(before: Option<&ID3D12Resource>, after: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
+    let borrow = |r: Option<&ID3D12Resource>| match r {
+        // SAFETY: borrowed pointer; the barrier never releases it.
+        Some(r) => unsafe { std::mem::transmute_copy(r) },
+        None => std::mem::ManuallyDrop::new(None),
+    };
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: borrow(before),
+                pResourceAfter: borrow(after),
+            }),
+        },
+    }
+}
+
+fn needs_legacy_aliasing_barrier(layout_before: u32, placed: bool) -> bool {
+    placed && layout_before == LAYOUT_UNDEFINED
+}
+
+fn can_clear_undefined_rt(
+    layout_before: u32,
+    layout_after: u32,
+    sub: [u32; 6],
+    dims_ok: bool,
+    rt_flag: bool,
+    typeless: bool,
+) -> bool {
+    layout_before == LAYOUT_UNDEFINED
+        && layout_after == LAYOUT_RENDER_TARGET
+        && dims_ok
+        && rt_flag
+        && !typeless
+        && (sub[0] == ALL_SUBRESOURCES || (sub[1] > 0 && sub[0] == 0 && sub[2] == 0 && sub[4] == 0))
+}
+
 fn legacy_transition(
     resource: &ID3D12Resource,
     subresource: u32,
@@ -1196,6 +1236,38 @@ fn push_subresource_transitions(
     }
 }
 
+fn clear_undefined_render_targets(list: &ID3D12GraphicsCommandList, rts: &[&ID3D12Resource]) {
+    if rts.is_empty() {
+        return;
+    }
+    // `ClearRenderTargetView` is valid only on direct command lists.
+    // SAFETY: `list` is a live `ID3D12GraphicsCommandList`.
+    if unsafe { list.GetType() } != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    for &rt in rts {
+        // SAFETY: `rt` is a live `ID3D12Resource`.
+        let desc = unsafe { rt.GetDesc() };
+        let f = desc.Format.0 as u32;
+        let typeless = f != 0 && crate::resource::family(f) == f && crate::resource::family(f + 1) == f;
+        let dims_ok = desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
+        let rt_flag = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).0 != 0;
+        if !can_clear_undefined_rt(LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET, [ALL_SUBRESOURCES, 0, 0, 0, 0, 0], dims_ok, rt_flag, typeless) {
+            continue;
+        }
+        static CLEAR_SAID: std::sync::Once = std::sync::Once::new();
+        CLEAR_SAID.call_once(|| {
+            tracing::info!(
+                "barriers: LARP_SAFE_RT_FALLBACK=1 clearing newly activated render targets on UNDEFINED->RENDER_TARGET"
+            );
+        });
+        let rtv = host.rtv(0, Some(rt), None);
+        // SAFETY: `list` is direct, `rt` just transitioned to `RENDER_TARGET`, and `rtv` is valid for it.
+        unsafe { list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None) };
+    }
+}
+
 /// Legacy `ResourceBarrier` fallback for devices without `ID3D12GraphicsCommandList7`.
 /// Emits a global UAV barrier (`pResource = NULL`) when `globals` is non-empty,
 /// and translates texture layout transitions (or same-state UAV orders) into
@@ -1208,8 +1280,10 @@ fn record_legacy(list: &ID3D12GraphicsCommandList, globals: &[Global], textures:
         }
         return;
     }
+    let safe_rt = crate::host::safe_rt_fallback();
     let has_global_uav = !globals.is_empty();
-    let mut barriers = Vec::with_capacity(usize::from(has_global_uav) + textures.len());
+    let mut barriers = Vec::with_capacity(usize::from(has_global_uav) + textures.len() * (1 + usize::from(safe_rt)));
+    let mut clear_rts: Vec<&ID3D12Resource> = Vec::new();
     if has_global_uav {
         barriers.push(legacy_uav(None));
     }
@@ -1221,6 +1295,15 @@ fn record_legacy(list: &ID3D12GraphicsCommandList, globals: &[Global], textures:
         let Some(resource) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else {
             continue;
         };
+        if safe_rt && needs_legacy_aliasing_barrier(t.layout[0], crate::poolheap::is_placed(resource)) {
+            static ALIAS_SAID: std::sync::Once = std::sync::Once::new();
+            ALIAS_SAID.call_once(|| {
+                tracing::info!(
+                    "barriers: LARP_SAFE_RT_FALLBACK=1 emitting legacy D3D12_RESOURCE_BARRIER_TYPE_ALIASING for pool-placed activations"
+                );
+            });
+            barriers.push(legacy_aliasing(None, Some(resource)));
+        }
         let before = legacy_state(t.layout[0]);
         let after = legacy_state(t.layout[1]);
         if before == after {
@@ -1232,11 +1315,17 @@ fn record_legacy(list: &ID3D12GraphicsCommandList, globals: &[Global], textures:
             continue;
         }
         push_subresource_transitions(&mut barriers, resource, t.sub, before, after);
+        if safe_rt && can_clear_undefined_rt(t.layout[0], t.layout[1], t.sub, true, true, false) {
+            clear_rts.push(resource);
+        }
     }
     if !barriers.is_empty() {
         // SAFETY: an open list; the barriers outlive the call, and the resources
         // they borrow are held by the caller.
         unsafe { list.ResourceBarrier(&barriers) };
+    }
+    if safe_rt && !clear_rts.is_empty() {
+        clear_undefined_render_targets(list, &clear_rts);
     }
 }
 
@@ -1954,5 +2043,53 @@ mod tests {
         assert_eq!(plan_legacy_subresources([0, 4, 0, 1, 0, 2], 4, 1, Some(2)), LegacySubresources::All);
         assert_eq!(plan_legacy_subresources([0, 4, 0, 1, 0, 1], 4, 1, Some(1)), LegacySubresources::All);
         assert_ne!(plan_legacy_subresources([0, 4, 0, 1, 0, 1], 4, 1, None), LegacySubresources::All);
+    }
+
+    #[test]
+    fn safe_rt_fallback_gates_legacy_aliasing_and_undefined_rt_clears() {
+        assert!(needs_legacy_aliasing_barrier(LAYOUT_UNDEFINED, true));
+        assert!(!needs_legacy_aliasing_barrier(LAYOUT_UNDEFINED, false));
+        assert!(!needs_legacy_aliasing_barrier(LAYOUT_COMMON, true));
+
+        assert!(can_clear_undefined_rt(
+            LAYOUT_UNDEFINED,
+            LAYOUT_RENDER_TARGET,
+            [ALL_SUBRESOURCES, 0, 0, 0, 0, 0],
+            true,
+            true,
+            false,
+        ));
+        assert!(can_clear_undefined_rt(
+            LAYOUT_UNDEFINED,
+            LAYOUT_RENDER_TARGET,
+            [0, 1, 0, 1, 0, 1],
+            true,
+            true,
+            false,
+        ));
+        assert!(!can_clear_undefined_rt(
+            LAYOUT_UNDEFINED,
+            LAYOUT_RENDER_TARGET,
+            [0, 1, 0, 1, 0, 1],
+            true,
+            true,
+            true,
+        ));
+        assert!(!can_clear_undefined_rt(
+            LAYOUT_COMMON,
+            LAYOUT_RENDER_TARGET,
+            [ALL_SUBRESOURCES, 0, 0, 0, 0, 0],
+            true,
+            true,
+            false,
+        ));
+        assert!(!can_clear_undefined_rt(
+            LAYOUT_UNDEFINED,
+            LAYOUT_SHADER_RESOURCE,
+            [ALL_SUBRESOURCES, 0, 0, 0, 0, 0],
+            true,
+            true,
+            false,
+        ));
     }
 }

@@ -2621,6 +2621,71 @@ fn refusal(format: DXGI_FORMAT, first: u64, count: u32, raw: bool, unit: u64, wi
     }
 }
 
+/// Opt-in D3DMetal diagnostic/workaround gate (`LARP_FIX_RGB32_BUFFERS=1`).
+/// When enabled, intercepts `R32G32B32` typed buffer views (SRV/UAV) and logs
+/// once per format; full 3-component correctness on D3DMetal requires
+/// shader-side lowering because `larp-shader` indexes `TypedBuffer` handles by
+/// 12-byte element stride (`bufferLoad`/`bufferStore`), so a view-only format
+/// swap (`R32` or `R32G32B32A32` or `RAW`) corrupts element stride or violates
+/// `TypedBuffer` descriptor matching.
+fn fix_rgb32_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FIX_RGB32_BUFFERS");
+        if on {
+            tracing::warn!(
+                "descriptor: LARP_FIX_RGB32_BUFFERS=1 enabled; intercepting R32G32B32 typed buffer views \
+                 (view-only format swaps cannot preserve 12-byte stride on D3DMetal without shader-side lowering)"
+            );
+        }
+        on
+    })
+}
+
+fn rgb32_format_tag(format: DXGI_FORMAT) -> Option<(&'static str, u8)> {
+    Some(match format {
+        DXGI_FORMAT_R32G32B32_TYPELESS => ("R32G32B32_TYPELESS", 0),
+        DXGI_FORMAT_R32G32B32_FLOAT => ("R32G32B32_FLOAT", 1),
+        DXGI_FORMAT_R32G32B32_UINT => ("R32G32B32_UINT", 2),
+        DXGI_FORMAT_R32G32B32_SINT => ("R32G32B32_SINT", 3),
+        _ => return None,
+    })
+}
+
+/// Logs once per `R32G32B32_*` format when [`fix_rgb32_buffers`] intercepts a
+/// typed buffer view (`SRV` or `UAV`).
+fn note_rgb32_typed_buffer_view(
+    unordered: bool,
+    title_format: DXGI_FORMAT,
+    effective_format: DXGI_FORMAT,
+    first: u64,
+    count: u32,
+    width: u64,
+) {
+    if !fix_rgb32_buffers() {
+        return;
+    }
+    let Some((name, bit)) = rgb32_format_tag(effective_format).or_else(|| rgb32_format_tag(title_format)) else {
+        return;
+    };
+    static SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let mask = 1u8 << bit;
+    if SEEN.fetch_or(mask, std::sync::atomic::Ordering::Relaxed) & mask != 0 {
+        return;
+    }
+    tracing::warn!(
+        kind = if unordered { "UAV" } else { "SRV" },
+        format = name,
+        title_format = title_format.0,
+        effective_format = effective_format.0,
+        first_element = first,
+        num_elements = count,
+        buffer_bytes = width,
+        "descriptor: intercepted R32G32B32 typed buffer view under LARP_FIX_RGB32_BUFFERS=1; \
+         D3DMetal falls back to R32G32 and full 3-component access requires shader-side lowering in larp-shader"
+    );
+}
+
 /// The typed format a typed shader view of a typeless format is made in,
 /// for the typeless formats of 32-bit channels (R32G32B32A32, R32G32B32,
 /// R32G32, R32): its float one. The host takes no typeless typed view;
@@ -2940,8 +3005,9 @@ fn buffer_srv_on(
 ) -> Option<(Option<ID3D12Resource>, u32)> {
     use buffer_null as w;
     let offset = shadow.offset(address);
+    let raw_title_format = desc.Format;
     #[cfg(feature = "diagnostics")]
-    let title_format = desc.Format;
+    let title_format = raw_title_format;
     // A structured view, or the title's raw view, as a raw view from the
     // 16 bytes at or below its bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
@@ -3061,6 +3127,9 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
+    if !raw && stride == 0 {
+        note_rgb32_typed_buffer_view(false, raw_title_format, desc.Format, first, count, width);
+    }
     crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
     #[cfg(feature = "diagnostics")]
     made_how(
@@ -3180,6 +3249,9 @@ fn buffer_uav(
             "unordered buffer view: the host would refuse it, left null"
         );
         return None;
+    }
+    if !raw && stride == 0 {
+        note_rgb32_typed_buffer_view(true, format, desc.Format, first, count, width);
     }
     let host = host()?;
     // SAFETY: a live buffer and a slot of our heap.
@@ -4377,6 +4449,26 @@ mod tests {
     /// normalized, depth and typeless ones, unsigned and signed for the
     /// integer ones, none for no format and for the formats no unordered
     /// view has (block-compressed, video, numbers that are no format).
+    #[test]
+    fn rgb32_format_tag_matches_all_rgb32_typed_formats_with_unique_bits() {
+        let cases = [
+            (DXGI_FORMAT_R32G32B32_TYPELESS, "R32G32B32_TYPELESS", 0u8),
+            (DXGI_FORMAT_R32G32B32_FLOAT, "R32G32B32_FLOAT", 1u8),
+            (DXGI_FORMAT_R32G32B32_UINT, "R32G32B32_UINT", 2u8),
+            (DXGI_FORMAT_R32G32B32_SINT, "R32G32B32_SINT", 3u8),
+        ];
+        let mut seen = 0u8;
+        for (fmt, name, bit) in cases {
+            assert_eq!(rgb32_format_tag(fmt), Some((name, bit)));
+            let mask = 1u8 << bit;
+            assert_eq!(seen & mask, 0);
+            seen |= mask;
+        }
+        assert_eq!(rgb32_format_tag(DXGI_FORMAT_R32G32B32A32_FLOAT), None);
+        assert_eq!(rgb32_format_tag(DXGI_FORMAT_R32G32_FLOAT), None);
+        assert_eq!(rgb32_format_tag(DXGI_FORMAT_R32_FLOAT), None);
+    }
+
     #[test]
     fn a_view_format_has_the_channel_class_shaders_take_it_in() {
         use Channels::{Float, Signed, Unsigned};
