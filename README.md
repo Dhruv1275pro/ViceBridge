@@ -3,6 +3,8 @@
 **Run Xbox Series games on PC and Mac.**  
 ViceBridge is a compatibility layer (forked from **AURA / larp**) with extra fallbacks so Xbox Series titles can run on **Windows**, **Apple Silicon Macs** (via Wine + D3DMetal), and **Linux** (via Wine / Proton).
 
+![Uploading Screenshot 2026-12-17 at 3.55.30 PM.png…]()
+
 > **Current Status:** Experimental macOS bring-up is active.  
 > On an 8 GB MacBook Air, ViceBridge launches the title cleanly, displays the **F10 settings menu**, renders the **Account Picker and loading artwork at 60 fps**, and has reached **live 3D in-game rendering** (nighttime city skyline, character silhouette, foliage, and world geometry). Audio is currently muted on Wine 7.7, and 8 GB unified-memory stability / shader completeness in 3D scenes are the active focus.  
 >
