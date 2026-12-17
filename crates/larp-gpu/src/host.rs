@@ -5443,6 +5443,15 @@ fn line_congested(lists: usize, flights: usize, max_lists: usize, max_flights: u
     lists >= max_lists || (max_flights != usize::MAX && flights >= max_flights)
 }
 
+fn wait_if_late_congested(congested: bool, max_lists: usize, max_flights: usize) {
+    if congested {
+        // Until there are fewer, not until there are none.
+        relay_wait(WHY_MOST, |line| !line.congested(max_lists, max_flights));
+    } else {
+        LINE_MOVED.notify_one();
+    }
+}
+
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
@@ -10941,16 +10950,7 @@ impl Host {
         drop(submitted);
     }
 
-fn wait_if_late_congested(congested: bool, max_lists: usize, max_flights: usize) {
-    if congested {
-        // Until there are fewer, not until there are none.
-        relay_wait(WHY_MOST, |line| !line.congested(max_lists, max_flights));
-    } else {
-        LINE_MOVED.notify_one();
-    }
-}
-
-/// Runs `list`, a closed list of frame generation's
+    /// Runs `list`, a closed list of frame generation's
     /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
     /// it so far, and signals `fence` with `value` behind it. The list
     /// reads the texture the title presents and textures of the caller's
@@ -15353,7 +15353,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | AURA {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        let text = format!(" | ViceBridge {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
