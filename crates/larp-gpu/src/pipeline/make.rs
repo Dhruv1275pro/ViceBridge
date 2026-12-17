@@ -839,17 +839,10 @@ fn pipeline_wait_budget() -> Option<Duration> {
 /// pipeline is rare (18 first drops in all of it) and costs one load or
 /// compile (a tenth of a second mostly; graphics ones are made on the
 /// waiting thread), so it is waited for too.
-fn waits_for_all_for(heartbeat: usize, low_ram_wine: bool) -> bool {
-    // On <= 10 GiB Wine/D3DMetal hosts, boundless per-frame waits stall single
-    // command buffers past macOS Metal's GPU watchdog timeout (92s+ -> Code=2).
-    // Falling back to bounded `wait` + `wait_lasting` keeps Metal responsive.
-    heartbeat != 0 && !low_ram_wine
-}
-
 fn waits_for_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = waits_for_all_for(HEARTBEAT.load(Ordering::Relaxed), crate::host::is_low_ram_wine());
+        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
         tracing::info!(
             on,
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
@@ -857,6 +850,26 @@ fn waits_for_all() -> bool {
         );
         on
     })
+}
+
+/// On <= 10 GiB Wine/D3DMetal hosts, cap cumulative per-frame `wait_for` stalls in
+/// play to 12 s so rendering threads still help compile PSOs (unlike a tiny 500 ms
+/// budget that drops all draws) while still presenting periodically before macOS
+/// Metal's GPU watchdog timeout (92 s -> `Code=2`).
+fn frame_wait_budget_exceeded(elapsed: Duration, low_ram_wine: bool, holding: bool) -> bool {
+    const LOW_RAM_WINE_FRAME_WAIT: Duration = Duration::from_secs(12);
+    low_ram_wine && !holding && elapsed >= LOW_RAM_WINE_FRAME_WAIT
+}
+
+fn frame_wait_elapsed(frame: u64) -> Duration {
+    static WINDOW: Mutex<(u64, Option<Instant>)> = Mutex::new((u64::MAX, None));
+    let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if window.0 != frame {
+        *window = (frame, Some(now));
+        return Duration::ZERO;
+    }
+    window.1.map_or(Duration::ZERO, |started| now.saturating_duration_since(started))
 }
 
 /// The title's watchdog heartbeat (0: not known for this build).
@@ -937,6 +950,11 @@ fn blocked_ms() -> f64 {
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
+    let low_ram_wine = crate::host::is_low_ram_wine();
+    if frame_wait_budget_exceeded(frame_wait_elapsed(frame), low_ram_wine, holding_input()) {
+        bump(p);
+        return;
+    }
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
@@ -970,7 +988,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
+        while p.made.get().is_none()
+            && !frame_wait_budget_exceeded(started.elapsed(), low_ram_wine, holding_input())
+        {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -3016,10 +3036,11 @@ mod tests {
     }
 
     #[test]
-    fn low_ram_wine_uses_bounded_pipeline_waits_to_avoid_metal_timeout() {
-        assert!(!waits_for_all_for(0, false));
-        assert!(waits_for_all_for(0x1234, false));
-        assert!(!waits_for_all_for(0x1234, true));
+    fn low_ram_wine_bounds_single_frame_wait_for_without_dropping_normal_draws() {
+        assert!(!frame_wait_budget_exceeded(Duration::from_secs(11), true, false));
+        assert!(frame_wait_budget_exceeded(Duration::from_secs(12), true, false));
+        assert!(!frame_wait_budget_exceeded(Duration::from_secs(30), false, false));
+        assert!(!frame_wait_budget_exceeded(Duration::from_secs(30), true, true));
     }
 
     #[test]
