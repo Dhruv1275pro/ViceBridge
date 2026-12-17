@@ -149,6 +149,47 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// Effective card budget given the system DXGI budget, `--card-budget` (`asked`),
+/// `LARP_LOW_RAM_HOST`, and installed physical RAM.
+///
+/// Under `LARP_LOW_RAM_HOST=1`, `--card-budget` is strictly respected as the ceiling
+/// (even if DXGI reports a smaller/zero or inflated value like D3DMetal's 10,922 MB),
+/// and when `--card-budget` is unset the budget is capped to 3/8 of installed physical
+/// RAM (at least 512 MiB) so unified-memory hosts do not treat host-backed swap budgets
+/// as free VRAM.
+fn effective_budget_for(system: u64, asked: u64, low_ram_host: bool, host_ram: u64) -> u64 {
+    if !low_ram_host {
+        return if asked == 0 { system } else { system.min(asked) };
+    }
+    if asked > 0 {
+        return if system == 0 { asked } else { system.min(asked) };
+    }
+    if host_ram > 0 {
+        let host_cap = (host_ram * 3 / 8).max(512 << 20);
+        if system == 0 { host_cap } else { system.min(host_cap) }
+    } else {
+        system
+    }
+}
+
+/// Effective card memory usage under `LARP_LOW_RAM_HOST=1`: takes the larger of
+/// DXGI's reported local usage and what `crate::hostmem` already accounts on the card,
+/// preventing D3DMetal lag/under-reporting from letting allocations overrun `--card-budget`.
+fn effective_used_for(dxgi_used: u64, accounted_card: u64, low_ram_host: bool) -> u64 {
+    if low_ram_host { dxgi_used.max(accounted_card) } else { dxgi_used }
+}
+
+/// The effective GPU budget ceiling for `system` bytes (strictly honoring `--card-budget`
+/// and `LARP_LOW_RAM_HOST=1`).
+pub(crate) fn effective_budget(system: u64) -> u64 {
+    effective_budget_for(
+        system,
+        ASKED.load(Relaxed),
+        crate::host::low_ram_host(),
+        crate::host::physical_ram_bytes(),
+    )
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
@@ -164,11 +205,30 @@ fn look() -> (Option<Figures>, u64) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
-    let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    let low_ram = crate::host::low_ram_host();
+    let accounted = if low_ram {
+        crate::hostmem::now().total(crate::hostmem::Place::Card)
+    } else {
+        0
+    };
+    l.figures = host.raw_video_memory().map(|[system, used, ..]| {
+        let budget = effective_budget(system);
+        let used = effective_used_for(used, accounted, low_ram);
+        if low_ram {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                if budget < system {
+                    tracing::info!(
+                        system_mb = system >> 20,
+                        effective_mb = budget >> 20,
+                        "LARP_LOW_RAM_HOST: capping effective card budget from system {} MB to {} MB",
+                        system >> 20,
+                        budget >> 20
+                    );
+                }
+            });
+        }
+        Figures { budget, system, used }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -247,7 +307,12 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let ceiling = if crate::host::low_ram_host() {
+        f.target()
+    } else {
+        f.budget / 10 * 8
+    };
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= ceiling;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -269,9 +334,14 @@ pub(crate) fn share_pool() -> bool {
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+    ASKED.unwrap_or_else(|| {
+        if crate::host::low_ram_host() {
+            return true;
+        }
+        match BY_BUDGET.get() {
+            Some(&share) => share,
+            None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        }
     })
 }
 
@@ -357,4 +427,36 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{effective_budget_for, effective_used_for};
+
+    #[test]
+    fn low_ram_host_caps_fake_d3dmetal_budget_and_honors_card_budget() {
+        const MIB: u64 = 1 << 20;
+        let fake_d3dmetal = 10922 * MIB;
+        let host_8g = 8191 * MIB;
+        // Without LARP_LOW_RAM_HOST, existing behavior is unchanged.
+        assert_eq!(effective_budget_for(fake_d3dmetal, 0, false, host_8g), fake_d3dmetal);
+        assert_eq!(effective_budget_for(fake_d3dmetal, 1024 * MIB, false, host_8g), 1024 * MIB);
+
+        // With LARP_LOW_RAM_HOST=1: --card-budget strictly caps fake 10,922 MB.
+        assert_eq!(effective_budget_for(fake_d3dmetal, 1024 * MIB, true, host_8g), 1024 * MIB);
+        // Even if system budget is reported as 0, explicit --card-budget holds.
+        assert_eq!(effective_budget_for(0, 1024 * MIB, true, host_8g), 1024 * MIB);
+        // When --card-budget is unset, fake 10,922 MB is capped to 3/8 of 8 GiB (~3071 MiB).
+        assert_eq!(effective_budget_for(fake_d3dmetal, 0, true, host_8g), host_8g * 3 / 8);
+        // If system reports less than host cap, the lower system budget still holds.
+        assert_eq!(effective_budget_for(2048 * MIB, 0, true, host_8g), 2048 * MIB);
+    }
+
+    #[test]
+    fn low_ram_host_floors_reported_usage_with_accounted_card_memory() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(effective_used_for(200 * MIB, 900 * MIB, false), 200 * MIB);
+        assert_eq!(effective_used_for(200 * MIB, 900 * MIB, true), 900 * MIB);
+        assert_eq!(effective_used_for(1200 * MIB, 900 * MIB, true), 1200 * MIB);
+    }
 }

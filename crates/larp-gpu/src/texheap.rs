@@ -66,14 +66,20 @@ unsafe extern "C" {
 /// Default D3D12 Memory Allocator heap block size.
 pub(crate) const BLOCK: u64 = 64 << 20;
 
-/// Heap block size for the current host: 32 MiB on low-RAM Wine hosts (`<= 10 GiB`)
-/// to cut free-space waste inside texture heaps, [`BLOCK`] (64 MiB) otherwise.
+/// Heap block size for the current host: 16 MiB under `LARP_LOW_RAM_HOST=1`,
+/// 32 MiB on low-RAM Wine hosts (`<= 10 GiB`), and [`BLOCK`] (64 MiB) otherwise.
 pub(crate) fn block_bytes() -> u64 {
-    block_bytes_for(crate::host::is_low_ram_wine())
+    block_bytes_for(crate::host::is_low_ram_wine(), crate::host::low_ram_host())
 }
 
-fn block_bytes_for(low_ram_wine: bool) -> u64 {
-    if low_ram_wine { 32 << 20 } else { BLOCK }
+fn block_bytes_for(low_ram_wine: bool, low_ram_host: bool) -> u64 {
+    if low_ram_host {
+        16 << 20
+    } else if low_ram_wine {
+        32 << 20
+    } else {
+        BLOCK
+    }
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.

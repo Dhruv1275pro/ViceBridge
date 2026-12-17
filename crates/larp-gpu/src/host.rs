@@ -14464,6 +14464,13 @@ pub(crate) fn is_low_ram_wine() -> bool {
     on_wine() && ram > 0 && ram <= (10 << 30)
 }
 
+/// `LARP_LOW_RAM_HOST=1`: opt-in low-RAM / unified-memory host tuning (cached once per run,
+/// default off).
+pub(crate) fn low_ram_host() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_LOW_RAM_HOST"))
+}
+
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
@@ -18047,11 +18054,8 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
-    /// The card's memory as the system accounts it to this process, in
-    /// bytes: the budget and the use of the card's own memory, then of the
-    /// PC's memory shared with the card (where the system moves what does
-    /// not fit on the card).
-    pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+    /// Raw DXGI memory info before `LARP_LOW_RAM_HOST` budget clamping.
+    pub(crate) fn raw_video_memory(&self) -> Option<[u64; 4]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -18064,6 +18068,20 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// The card's memory as the system accounts it to this process, in
+    /// bytes: the budget and the use of the card's own memory, then of the
+    /// PC's memory shared with the card (where the system moves what does
+    /// not fit on the card).
+    pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+        let [raw_budget, used, shared_budget, shared_used] = self.raw_video_memory()?;
+        let budget = if low_ram_host() {
+            crate::cardmem::effective_budget(raw_budget)
+        } else {
+            raw_budget
+        };
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -18071,21 +18089,21 @@ impl Host {
         // seconds later, was the first to show it. We reserve nothing
         // and make the swap chain once, at the start.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-        let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
+        let now = [budget, used, shared_used];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
-        if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
+        if last[0] != 0 && last[0].abs_diff(budget) >= (256u64 << 20) {
             tracing::debug!(
                 "card memory: the system changed its budget from {} MB to {} MB (frame {}); at the last look {} MB of \
                  the card's and {} MB of the PC's shared memory were in use",
                 last[0] >> 20,
-                own.Budget >> 20,
+                budget >> 20,
                 crate::frame::current(),
                 last[1] >> 20,
                 last[2] >> 20
             );
             self.log_video_memory("right after that change");
         }
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        Some([budget, used, shared_budget, shared_used])
     }
 
     /// The host adapter's dedicated video memory in bytes (its physical
@@ -18189,7 +18207,11 @@ impl Host {
         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
-        Some([all(&own), all(&shared)])
+        let mut own_group = all(&own);
+        if low_ram_host() {
+            own_group[0] = crate::cardmem::effective_budget(own_group[0]);
+        }
+        Some([own_group, all(&shared)])
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.

@@ -1506,6 +1506,17 @@ fn lazy_pipelines() -> bool {
     })
 }
 
+const LOW_RAM_QUEUED_CAP: u64 = 128;
+
+fn should_cap_speculative_queue(
+    low_ram_host: bool,
+    blob_failed: u64,
+    waiting: u64,
+    is_world: bool,
+) -> bool {
+    low_ram_host && !is_world && blob_failed > 0 && waiting >= LOW_RAM_QUEUED_CAP
+}
+
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
@@ -1513,6 +1524,25 @@ fn queue(p: &Arc<Pending>) {
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
     if lazy_pipelines() || queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+        return;
+    }
+    let waiting = WAITING.load(Ordering::Relaxed);
+    let blob_failed = super::blobs::blob_failed_count();
+    if should_cap_speculative_queue(
+        crate::host::low_ram_host(),
+        blob_failed,
+        waiting,
+        p.world.load(Ordering::Relaxed),
+    ) {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                waiting,
+                blob_failed,
+                cap = LOW_RAM_QUEUED_CAP,
+                "pipelines (LARP_LOW_RAM_HOST): capping speculative background queue because host blobs are unavailable; drawn pipelines still compile on demand"
+            );
+        }
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -1843,6 +1873,10 @@ fn finished() {
     }
 }
 
+fn queue_depths() -> Option<(usize, usize, usize)> {
+    QUEUE.try_lock().ok().map(|q| (q.requested.len(), q.compute_queued.len(), q.queued.len()))
+}
+
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty (while the title is held, and
@@ -1851,6 +1885,7 @@ fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
+    const LOW_RAM_DIAG_INTERVAL: Duration = Duration::from_secs(5);
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1859,6 +1894,7 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
+        let mut last_low_ram_diag = Instant::now();
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -1885,6 +1921,30 @@ fn progress() {
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
+            if waiting > 0
+                && crate::host::low_ram_host()
+                && last_low_ram_diag.elapsed() >= LOW_RAM_DIAG_INTERVAL
+            {
+                last_low_ram_diag = Instant::now();
+                let (requested, compute_queued, graphics_queued) = match queue_depths() {
+                    Some((r, c, g)) => (Some(r), Some(c), Some(g)),
+                    None => (None, None, None),
+                };
+                tracing::info!(
+                    waiting,
+                    requested = ?requested,
+                    compute_queued = ?compute_queued,
+                    graphics_queued = ?graphics_queued,
+                    busy = BUSY.load(Ordering::Relaxed),
+                    finished = FINISHED.load(Ordering::Relaxed),
+                    loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                    created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                    blob_failed = super::blobs::blob_failed_count(),
+                    blobs_written = super::blobs::written_count(),
+                    blob_write_queue = super::blobs::queued_writes(),
+                    "pipelines (LARP_LOW_RAM_HOST): compile queue progress"
+                );
+            }
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
@@ -2238,9 +2298,28 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (workers, while_held) = resolved_worker_counts(crate::host::on_wine(), ram_gib, asked, logical);
+    let (workers, while_held) = resolved_worker_counts_for(
+        crate::host::on_wine(),
+        ram_gib,
+        asked,
+        logical,
+        crate::host::low_ram_host(),
+    );
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+fn resolved_worker_counts_for(
+    on_wine: bool,
+    ram_gib: Option<u64>,
+    asked: Option<usize>,
+    logical: usize,
+    low_ram_host: bool,
+) -> (usize, usize) {
+    if asked.is_none() && low_ram_host {
+        return (1, 1);
+    }
+    resolved_worker_counts(on_wine, ram_gib, asked, logical)
 }
 
 /// Resolves `(steady, while_held)` pipeline workers, capping default Wine runs
@@ -3138,6 +3217,19 @@ mod tests {
         assert_eq!(resolved_worker_counts(true, Some(7), Some(2), 4), (2, 2));
         assert_eq!(resolved_worker_counts(false, Some(7), None, 4), (3, 4));
         assert_eq!(resolved_worker_counts(true, Some(31), None, 12), (9, 12));
+        assert_eq!(
+            resolved_worker_counts_for(true, Some(31), None, 12, true),
+            (1, 1)
+        );
+        assert_eq!(
+            resolved_worker_counts_for(true, Some(31), Some(2), 12, true),
+            (2, 2)
+        );
+        assert!(!should_cap_speculative_queue(false, 5, 1_200, false));
+        assert!(!should_cap_speculative_queue(true, 0, 1_200, false));
+        assert!(!should_cap_speculative_queue(true, 5, 127, false));
+        assert!(!should_cap_speculative_queue(true, 5, 1_200, true));
+        assert!(should_cap_speculative_queue(true, 1, 128, false));
     }
 
     #[test]

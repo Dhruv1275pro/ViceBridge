@@ -263,18 +263,57 @@ fn vkd3d_host() -> Option<&'static str> {
             tracing::warn!("pipeline blobs: no pipeline of ours to read the host from, the entries are in `blobs`");
             return None;
         };
+        enum Probe {
+            Header(Vec<u8>),
+            Short(usize),
+            Err(windows::core::Error),
+        }
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
-        let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
-            // SAFETY: the blob's own bytes, alive until it is released.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
-            // Version, vendor, device (12 bytes), a checksum of the
-            // contents (4), then build, interface key and UUID (32).
-            (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
-        });
-        let Some(header) = header else {
-            tracing::warn!("pipeline blobs: no cached blob of our own pipeline to read the host from, the entries are in `blobs`");
-            return None;
+        let probe = match unsafe { pso.GetCachedBlob() } {
+            Ok(blob) => {
+                // SAFETY: the blob's own bytes, alive until it is released.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+                };
+                // Version, vendor, device (12 bytes), a checksum of the
+                // contents (4), then build, interface key and UUID (32).
+                if bytes.len() >= 48 {
+                    Probe::Header([&bytes[..12], &bytes[16..48]].concat())
+                } else {
+                    Probe::Short(bytes.len())
+                }
+            }
+            Err(e) => Probe::Err(e),
+        };
+        let header = match probe {
+            Probe::Header(header) => header,
+            Probe::Short(bytes) => {
+                if crate::host::low_ram_host() {
+                    tracing::warn!(
+                        bytes,
+                        "pipeline blobs (LARP_LOW_RAM_HOST): own pipeline GetCachedBlob returned < 48 bytes; using `blobs`"
+                    );
+                } else {
+                    tracing::warn!(
+                        "pipeline blobs: no cached blob of our own pipeline to read the host from, the entries are in `blobs`"
+                    );
+                }
+                return None;
+            }
+            Probe::Err(e) => {
+                if crate::host::low_ram_host() {
+                    tracing::warn!(
+                        hresult = %format_args!("{:#010x}", e.code().0 as u32),
+                        error = %e,
+                        "pipeline blobs (LARP_LOW_RAM_HOST): own pipeline GetCachedBlob failed; using `blobs`"
+                    );
+                } else {
+                    tracing::warn!(
+                        "pipeline blobs: no cached blob of our own pipeline to read the host from, the entries are in `blobs`"
+                    );
+                }
+                return None;
+            }
         };
         // FNV-1a, 64 bits.
         let hash = header.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
@@ -694,13 +733,27 @@ fn should_serialize_compiles(on_wine: bool, ram_gib: Option<u64>, preload_thread
     on_wine && (ram_gib.is_some_and(|gb| gb <= 12) || preload_threads.is_some_and(|v| v.trim() == "1"))
 }
 
+fn should_serialize_compiles_for(
+    on_wine: bool,
+    ram_gib: Option<u64>,
+    preload_threads: Option<&str>,
+    low_ram_host: bool,
+) -> bool {
+    should_serialize_compiles(on_wine, ram_gib, preload_threads) || low_ram_host
+}
+
 static COMPILE_GATE: Mutex<()> = Mutex::new(());
 
 fn serialize_compiles() -> bool {
     static SERIALIZE: OnceLock<bool> = OnceLock::new();
     *SERIALIZE.get_or_init(|| {
         let env = std::env::var("LARP_PRELOAD_THREADS").ok();
-        let on = should_serialize_compiles(crate::host::on_wine(), super::make::total_ram_gib(), env.as_deref());
+        let on = should_serialize_compiles_for(
+            crate::host::on_wine(),
+            super::make::total_ram_gib(),
+            env.as_deref(),
+            crate::host::low_ram_host(),
+        );
         if on {
             tracing::info!("pipeline blobs: serializing driver pipeline compiles on low-memory Wine host");
         }
@@ -813,14 +866,40 @@ fn pipeline_in<T>(
     let blob = cached_blob(&pso);
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
+    static LOGGED_BLOB_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LOGGED_BLOB_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LOGGED_BLOB_ERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     match blob {
-        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            if crate::host::low_ram_host() && !LOGGED_BLOB_OK.swap(true, Relaxed) {
+                tracing::info!(
+                    kind = KINDS[kind],
+                    bytes = blob.len(),
+                    "pipeline blobs (LARP_LOW_RAM_HOST): GetCachedBlob succeeded"
+                );
+            }
+            keep(store, name, blob, replace);
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
+            if crate::host::low_ram_host() && !LOGGED_BLOB_EMPTY.swap(true, Relaxed) {
+                tracing::warn!(
+                    kind = KINDS[kind],
+                    "pipeline blobs (LARP_LOW_RAM_HOST): GetCachedBlob returned S_OK with 0 bytes; compiled pipelines cannot be saved to disk"
+                );
+            }
         }
         Err(e) => {
             if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, "pipeline blobs: the host gave none for a pipeline, it is compiled again by the next run");
+            }
+            if crate::host::low_ram_host() && !LOGGED_BLOB_ERR.swap(true, Relaxed) {
+                tracing::warn!(
+                    kind = KINDS[kind],
+                    hresult = %format_args!("{:#010x}", e.code().0 as u32),
+                    error = %e,
+                    "pipeline blobs (LARP_LOW_RAM_HOST): GetCachedBlob failed; compiled pipelines cannot be saved to disk"
+                );
             }
         }
     }
@@ -876,6 +955,16 @@ pub(crate) fn queued_writes() -> u64 {
     COUNTS.queue.load(Relaxed)
 }
 
+/// Entries written to disk since the start.
+pub(crate) fn written_count() -> u64 {
+    COUNTS.written.load(Relaxed)
+}
+
+/// `GetCachedBlob` calls that returned empty or failed since the start.
+pub(crate) fn blob_failed_count() -> u64 {
+    COUNTS.blob_failed.load(Relaxed)
+}
+
 /// The most entries given to the writer and not written yet at once, since
 /// the start.
 pub(crate) fn queue_peak() -> u64 {
@@ -908,8 +997,12 @@ fn send(job: Job) -> bool {
                     Job::Entry { dir, pending, name, blob, replace } => {
                         write(&dir, &name, &blob, replace);
                         forget(&pending, &name, &blob);
+                        if crate::host::low_ram_host() {
+                            maybe_flush_low_ram();
+                        }
                     }
                     Job::Created => {
+                        record_created_flush(crate::host::now_ms(), COUNTS.written.load(Relaxed));
                         save_created();
                         say("a save of the list");
                     }
@@ -964,23 +1057,90 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     }
 }
 
-/// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
-pub(crate) fn save_soon() {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+const NORMAL_CREATED_FLUSH_INTERVAL_MS: u64 = 20_000;
+const LOW_RAM_FLUSH_INTERVAL_MS: u64 = 5_000;
+const LOW_RAM_FLUSH_EVERY_WRITES: u64 = 32;
+
+static LAST_CREATED_FLUSH_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_CREATED_FLUSH_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+fn record_created_flush(now_ms: u64, written: u64) {
+    LAST_CREATED_FLUSH_MS.store(now_ms, Relaxed);
+    LAST_CREATED_FLUSH_WRITTEN.store(written, Relaxed);
+}
+
+fn flush_due(
+    last_ms: u64,
+    now_ms: u64,
+    interval_ms: u64,
+    written_since_last: u64,
+    write_threshold: u64,
+    created_waiting: bool,
+) -> bool {
+    if !created_waiting && written_since_last == 0 {
+        return false;
+    }
+    now_ms.saturating_sub(last_ms) >= interval_ms
+        || (write_threshold > 0 && written_since_last >= write_threshold)
+}
+
+fn maybe_flush_low_ram() {
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
-        return;
-    }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    let last_written = LAST_CREATED_FLUSH_WRITTEN.load(Relaxed);
+    let delta = written.saturating_sub(last_written);
+    if !flush_due(
+        LAST_CREATED_FLUSH_MS.load(Relaxed),
+        now,
+        LOW_RAM_FLUSH_INTERVAL_MS,
+        delta,
+        LOW_RAM_FLUSH_EVERY_WRITES,
+        super::created::waiting(),
+    ) {
         return;
     }
-    LAST.store(now, Relaxed);
-    WRITTEN.store(written, Relaxed);
+    record_created_flush(now, written);
+    save_created();
+    if delta > 0 {
+        tracing::info!(
+            flushed_blobs = delta,
+            written_total = written,
+            queued = COUNTS.queue.load(Relaxed),
+            "pipeline blobs (LARP_LOW_RAM_HOST): flushed compiled entries and creation lists"
+        );
+    }
+}
+
+/// Called once a second by the host's sweep: at most
+/// every 20 s (or every 5 s / 32 written blobs under `LARP_LOW_RAM_HOST=1`),
+/// when the title created pipelines the list lacks or entries were written
+/// since the last time, the writer appends to the list and says the counts.
+pub(crate) fn save_soon() {
+    let low_ram = crate::host::low_ram_host();
+    let now = crate::host::now_ms();
+    let written = COUNTS.written.load(Relaxed);
+    let delta = written.saturating_sub(LAST_CREATED_FLUSH_WRITTEN.load(Relaxed));
+    let interval_ms = if low_ram {
+        LOW_RAM_FLUSH_INTERVAL_MS
+    } else {
+        NORMAL_CREATED_FLUSH_INTERVAL_MS
+    };
+    let write_threshold = if low_ram {
+        LOW_RAM_FLUSH_EVERY_WRITES
+    } else {
+        0
+    };
+    if !flush_due(
+        LAST_CREATED_FLUSH_MS.load(Relaxed),
+        now,
+        interval_ms,
+        delta,
+        write_threshold,
+        super::created::waiting(),
+    ) {
+        return;
+    }
+    record_created_flush(now, written);
     send(Job::Created);
 }
 
@@ -990,6 +1150,10 @@ pub(crate) fn end() {
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
+    }
+    if crate::host::low_ram_host() && super::created::waiting() {
+        record_created_flush(crate::host::now_ms(), COUNTS.written.load(Relaxed));
+        save_created();
     }
     say("the end");
 }

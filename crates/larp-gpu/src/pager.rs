@@ -265,10 +265,12 @@ fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let host_ram = crate::host::physical_ram_bytes();
+    let low_ram = crate::host::low_ram_host();
     let physical = effective_physical_vram(
         crate::host::host().map_or(0, |h| h.adapter_memory()),
-        crate::host::on_wine(),
-        crate::host::physical_ram_bytes(),
+        crate::host::on_wine() || low_ram,
+        host_ram,
     );
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     let asked = auto_stream_budget(asked, process, physical);
@@ -300,7 +302,8 @@ fn lower_budget() {
         }
     }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
-    if keep_pool() {
+    let keep_env = std::env::var("LARP_STREAM_KEEP_POOL").ok();
+    let Some(pool_budget) = pool_budget_plan(asked, own, from == BUDGET_ASKED, keep_env.as_deref(), low_ram, host_ram) else {
         // The pool's own budget also admits the loads the categories' fit cannot give up: what
         // finishes a save, the map, the phone, a cut. Lowered, those are refused for as long as
         // the pool holds what it may not give back, and the title waits on them without end (a
@@ -317,19 +320,28 @@ fn lower_budget() {
             mb(1)
         );
         return;
-    }
-    // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    };
+    // SAFETY: the title's pool budget (`g_mem_stream_pool_budget`), an integer byte-count ceiling
+    // only (does not alter `ARENA` base/size or title pointers).
+    unsafe { (t.budget as *mut u64).write_volatile(pool_budget) };
     BUDGET_FROM.store(from, Relaxed);
     if stream_loan_on() {
         OWN.store(own & !0xFFFF, Relaxed);
-        LOWERED.store(asked, Relaxed);
+        LOWERED.store(pool_budget, Relaxed);
     }
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}{}; saved {} MB vs title pool), \
+         its category budgets lowered for {} MB from {} MB to {} MB",
         own >> 20,
-        asked >> 20,
+        pool_budget >> 20,
         source,
+        if low_ram && keep_env.as_deref().is_none_or(|v| v.trim().is_empty()) {
+            ", LARP_LOW_RAM_HOST"
+        } else {
+            ""
+        },
+        own.saturating_sub(pool_budget) >> 20,
+        asked >> 20,
         mb(0),
         mb(1)
     );
@@ -496,14 +508,35 @@ fn repaid(budget: u64, lowered: u64, used: u64) -> u64 {
     budget.min(lowered.max(used.saturating_add(0xFFFF) & !0xFFFF))
 }
 
-/// Whether the title's pool keeps its own budget, only its categories lowered for the budget
-/// the launch asks for (`LARP_STREAM_KEEP_POOL`, on unless `0` or `off`; off lowers the pool
-/// too, with the loan in the streaming pause).
-fn keep_pool() -> bool {
-    !std::env::var("LARP_STREAM_KEEP_POOL").is_ok_and(|v| {
-        let v = v.trim();
-        v == "0" || v.eq_ignore_ascii_case("off")
-    })
+/// Decides whether and to what byte ceiling `g_mem_stream_pool_budget` should be lowered:
+/// - `LARP_STREAM_KEEP_POOL=0|off` always lowers the pool to `asked` (with `LARP_STREAM_LOAN`
+///   temporarily lending up to `own` during `STREAMING_PAUSE`).
+/// - Explicit `LARP_STREAM_KEEP_POOL=1|on` always keeps `own`.
+/// - When `LARP_STREAM_KEEP_POOL` is unset and `LARP_LOW_RAM_HOST=1`, shrinks `own` (3,977 MB)
+///   to `asked` (if `--stream-budget` was set) or a safe host-RAM floor (`3/16` of physical RAM,
+///   ~1,535 MB on 8 GB) while category budgets stay at `asked` (341 MB) and `LARP_STREAM_LOAN`
+///   prevents pause deadlocks.
+fn pool_budget_plan(
+    asked: u64,
+    own: u64,
+    explicit_stream_budget: bool,
+    keep_pool_env: Option<&str>,
+    low_ram_host: bool,
+    host_ram: u64,
+) -> Option<u64> {
+    if let Some(raw) = keep_pool_env.map(str::trim).filter(|v| !v.is_empty()) {
+        return (raw == "0" || raw.eq_ignore_ascii_case("off")).then_some(asked);
+    }
+    if !low_ram_host {
+        return None;
+    }
+    let target = if explicit_stream_budget || host_ram == 0 {
+        asked
+    } else {
+        let floor = ((host_ram * 3 / 16) & !0xFFFF).max(512 << 20);
+        asked.max(floor) & !0xFFFF
+    };
+    (target < own).then_some(target)
 }
 
 /// Whether the budget is lent in the title's streaming pause
@@ -1499,6 +1532,27 @@ mod tests {
         // Native Windows or > 10 GiB Wine hosts keep DXGI physical memory unchanged.
         assert_eq!(effective_physical_vram(d3dmetal_vram, false, air_8g_ram), d3dmetal_vram);
         assert_eq!(effective_physical_vram(16 << 30, true, 16 << 30), 16 << 30);
+    }
+
+    #[test]
+    fn pool_budget_plan_shrinks_3977_mb_pool_under_low_ram_host_safely() {
+        const MIB: u64 = 1 << 20;
+        let own = 3977 * MIB;
+        let asked = 341 * MIB;
+        let air_8g = 8191 * MIB;
+
+        // Default (no LARP_LOW_RAM_HOST, unset env): keeps 3977 MB pool.
+        assert_eq!(pool_budget_plan(asked, own, false, None, false, air_8g), None);
+        // Explicit LARP_STREAM_KEEP_POOL=0: lowers to asked.
+        assert_eq!(pool_budget_plan(asked, own, false, Some("0"), false, air_8g), Some(asked));
+        assert_eq!(pool_budget_plan(asked, own, false, Some(" off "), true, air_8g), Some(asked));
+        // Explicit LARP_STREAM_KEEP_POOL=1 overrides LARP_LOW_RAM_HOST.
+        assert_eq!(pool_budget_plan(asked, own, false, Some("1"), true, air_8g), None);
+        // LARP_LOW_RAM_HOST=1 with unset env shrinks 3977 MB pool to ~1535 MB (~2442 MB saved).
+        let expected_floor = ((air_8g * 3 / 16) & !0xFFFF).max(512 << 20);
+        assert_eq!(pool_budget_plan(asked, own, false, None, true, air_8g), Some(expected_floor));
+        // Explicit --stream-budget honors asked directly under LARP_LOW_RAM_HOST=1.
+        assert_eq!(pool_budget_plan(asked, own, true, None, true, air_8g), Some(asked));
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

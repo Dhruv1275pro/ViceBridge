@@ -245,11 +245,19 @@ fn tier(device: &ID3D12Device) -> i32 {
     }
     TIER.store(tier, Ordering::Relaxed);
     if tier < D3D12_TILED_RESOURCES_TIER_1.0 {
-        tracing::warn!(
-            tier,
-            "no tiled resources on the host device: ray tracing's structure memory and positions' pool and the buffers of \
-             streamed geometry are made whole"
-        );
+        if crate::host::low_ram_host() && host_rt_off(device) {
+            tracing::warn!(
+                tier,
+                "no tiled resources on the host device: streamed geometry's buffers are compact whole buffers; \
+                 LARP_LOW_RAM_HOST skips unused ray-tracing structure memory and positions' pool"
+            );
+        } else {
+            tracing::warn!(
+                tier,
+                "no tiled resources on the host device: ray tracing's structure memory and positions' pool and the buffers of \
+                 streamed geometry are made whole"
+            );
+        }
     } else {
         tracing::info!(
             tier,
@@ -258,6 +266,74 @@ fn tier(device: &ID3D12Device) -> i32 {
         );
     }
     tier
+}
+
+/// Minimum stub buffer size (64 KiB) when an unused whole RT allocation is skipped under
+/// `LARP_LOW_RAM_HOST=1`.
+pub(crate) const STUB_BYTES: u64 = 64 << 10;
+
+/// Bytes saved by skipping or stubbing unused whole RT allocations per RT class
+/// (`Class::Positions`, `Class::Structures`).
+static SAVED_RT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether host ray tracing is disabled for `LARP_LOW_RAM_HOST=1` given the host DXR tier
+/// and `LARP_ALLOW_NO_RT` / `LARP_SOFT_RT`.
+pub(crate) fn rt_disabled_for_low_ram(
+    low_ram_host: bool,
+    dxr_tier: Option<i32>,
+    allow_no_rt: bool,
+    soft_rt: bool,
+) -> bool {
+    low_ram_host && (allow_no_rt || soft_rt || dxr_tier.is_none_or(|t| t < D3D12_RAYTRACING_TIER_1_1.0))
+}
+
+/// Whether `device` has host ray tracing turned off under `LARP_LOW_RAM_HOST=1`.
+pub(crate) fn host_rt_off(device: &ID3D12Device) -> bool {
+    rt_disabled_for_low_ram(
+        crate::host::low_ram_host(),
+        crate::host::raytracing_tier(device),
+        larp_core::switch::on("LARP_ALLOW_NO_RT"),
+        larp_shader::soft_rt(),
+    )
+}
+
+/// Whether a full-size whole allocation for `class` should be skipped or backed by a minimal
+/// stub under `LARP_LOW_RAM_HOST=1`: structure memory when host RT is off, and the positions'
+/// pool when host RT is off or no loaded shader replacement reads positions (`positions="not read"`).
+pub(crate) fn stub_whole_rt(
+    class: Class,
+    low_ram_host: bool,
+    rt_off: bool,
+    reads_positions: bool,
+) -> bool {
+    if !low_ram_host {
+        return false;
+    }
+    match class {
+        Class::Structures => rt_off,
+        Class::Positions => rt_off || !reads_positions,
+        Class::Geometry => false,
+    }
+}
+
+/// Records `requested - allocated` bytes saved from avoiding full-size whole RT allocations.
+pub(crate) fn note_rt_saved(class: Class, requested: u64, allocated: u64) {
+    let saved = requested.saturating_sub(allocated);
+    if saved == 0 {
+        return;
+    }
+    let idx = match class {
+        Class::Positions => 0,
+        Class::Structures => 1,
+        Class::Geometry => return,
+    };
+    SAVED_RT[idx].fetch_add(saved, Ordering::Relaxed);
+}
+
+/// Total MB saved across RT positions and structure memory under `LARP_LOW_RAM_HOST=1`.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn rt_saved_mb() -> u64 {
+    (SAVED_RT[0].load(Ordering::Relaxed) + SAVED_RT[1].load(Ordering::Relaxed)) >> 20
 }
 
 /// A buffer of `class` was made whole where a reserved one was asked for (counted).
@@ -303,6 +379,14 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        if stub_whole_rt(
+            class,
+            crate::host::low_ram_host(),
+            host_rt_off(&host.device),
+            crate::shader_replace::any_reads_positions(),
+        ) {
+            return None;
+        }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
@@ -656,5 +740,32 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn low_ram_host_skips_unused_rt_whole_allocations() {
+        use super::{Class, D3D12_RAYTRACING_TIER_1_0, D3D12_RAYTRACING_TIER_1_1, rt_disabled_for_low_ram, stub_whole_rt};
+
+        // Disabled when LARP_LOW_RAM_HOST is off.
+        assert!(!rt_disabled_for_low_ram(false, Some(0), true, true));
+        assert!(!stub_whole_rt(Class::Structures, false, true, false));
+        assert!(!stub_whole_rt(Class::Positions, false, true, false));
+
+        // On low-RAM host: tier 0.0 / 1.0 / None, LARP_ALLOW_NO_RT=1, or LARP_SOFT_RT=1 disable host RT.
+        assert!(rt_disabled_for_low_ram(true, Some(0), false, false));
+        assert!(rt_disabled_for_low_ram(true, Some(D3D12_RAYTRACING_TIER_1_0.0), false, false));
+        assert!(rt_disabled_for_low_ram(true, None, false, false));
+        assert!(rt_disabled_for_low_ram(true, Some(D3D12_RAYTRACING_TIER_1_1.0), true, false));
+        assert!(rt_disabled_for_low_ram(true, Some(D3D12_RAYTRACING_TIER_1_1.0), false, true));
+        assert!(!rt_disabled_for_low_ram(true, Some(D3D12_RAYTRACING_TIER_1_1.0), false, false));
+
+        // Structures are skipped whenever RT is off; positions when RT is off or positions are not read.
+        assert!(stub_whole_rt(Class::Structures, true, true, true));
+        assert!(!stub_whole_rt(Class::Structures, true, false, false));
+        assert!(stub_whole_rt(Class::Positions, true, true, true));
+        assert!(stub_whole_rt(Class::Positions, true, false, false));
+        assert!(!stub_whole_rt(Class::Positions, true, false, true));
+        // Streamed geometry is never skipped as unused RT.
+        assert!(!stub_whole_rt(Class::Geometry, true, true, false));
     }
 }

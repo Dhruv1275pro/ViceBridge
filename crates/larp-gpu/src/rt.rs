@@ -223,9 +223,26 @@ fn made() -> Option<&'static Ready> {
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
-    let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
+    let raw_tier = crate::host::raytracing_tier(&host.device);
+    let tier = raw_tier.unwrap_or(0);
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = %crate::host::tier_text(tier), "host ray tracing: the device's ray-tracing tier");
+    let low_ram = crate::host::low_ram_host();
+    let allow_no_rt = larp_core::switch::on("LARP_ALLOW_NO_RT");
+    let soft_rt = larp_shader::soft_rt();
+    if crate::sparse::rt_disabled_for_low_ram(low_ram, raw_tier, allow_no_rt, soft_rt) {
+        let pool_bytes = pool_bytes();
+        let pool_mb = pool_bytes >> 20;
+        crate::sparse::note_rt_saved(Class::Positions, pool_bytes, 0);
+        tracing::info!(
+            tier = %crate::host::tier_text(tier),
+            allow_no_rt,
+            soft_rt,
+            saved_mb = pool_mb,
+            "LARP_LOW_RAM_HOST: host ray tracing is off; skipping positions' pool ({pool_mb} MB) and host structure buffers"
+        );
+        return None;
+    }
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
         return None;
@@ -276,6 +293,29 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
+    if crate::sparse::stub_whole_rt(
+        Class::Positions,
+        crate::host::low_ram_host(),
+        crate::sparse::host_rt_off(device),
+        crate::shader_replace::any_reads_positions(),
+    ) {
+        let stub = crate::sparse::STUB_BYTES;
+        let pool = buffer(stub, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WHAT)?;
+        crate::host::name(&pool, || "host ray tracing: the positions' pool (stub)".into());
+        // SAFETY: a live buffer.
+        let gpu = unsafe { pool.GetGPUVirtualAddress() };
+        *ranges() = Some(Pool::new(0, None));
+        crate::sparse::note_rt_saved(Class::Positions, size, stub);
+        tracing::info!(
+            requested_mb = size >> 20,
+            stub_kb = stub >> 10,
+            saved_mb = size.saturating_sub(stub) >> 20,
+            "LARP_LOW_RAM_HOST: positions' pool unused (positions=\"not read\" or RT off); using {} KiB stub (saved {} MB)",
+            stub >> 10,
+            size.saturating_sub(stub) >> 20
+        );
+        return Some(Copies { _pool: pool, gpu, triangles, copy, instances });
+    }
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
     let pool = match &sparse {
         Some(s) => {
@@ -1450,6 +1490,27 @@ const ASIDE_MOST: usize = 16;
 /// met the range.
 fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+    let host = host()?;
+    if reserved
+        && crate::sparse::stub_whole_rt(
+            Class::Structures,
+            crate::host::low_ram_host(),
+            crate::sparse::host_rt_off(&host.device),
+            false,
+        )
+    {
+        let stub = crate::sparse::STUB_BYTES;
+        crate::sparse::note_rt_saved(Class::Structures, size, stub);
+        tracing::info!(
+            requested_mb = size >> 20,
+            stub_kb = stub >> 10,
+            saved_mb = size.saturating_sub(stub) >> 20,
+            "LARP_LOW_RAM_HOST: skipping whole structure buffer (host RT off); using {} KiB stub (saved {} MB)",
+            stub >> 10,
+            size.saturating_sub(stub) >> 20
+        );
+        return Some((buffer(stub, STATE, what)?, None));
+    }
     let mut aside = Vec::new();
     loop {
         let sparse = if reserved { Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures) } else { None };

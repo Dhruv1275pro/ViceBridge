@@ -530,4 +530,20 @@ fn low_ram_or_single_worker_wine_serializes_driver_compiles() {
     assert!(should_serialize_compiles(true, Some(12), None));
     assert!(should_serialize_compiles(true, Some(31), Some("1")));
     assert!(should_serialize_compiles(true, None, Some(" 1 ")));
+    assert!(should_serialize_compiles_for(true, Some(31), None, true));
+}
+
+#[test]
+fn low_ram_flush_due_triggers_on_interval_or_write_threshold() {
+    let low = |last, now, written, created| {
+        flush_due(last, now, LOW_RAM_FLUSH_INTERVAL_MS, written, LOW_RAM_FLUSH_EVERY_WRITES, created)
+    };
+    assert!(!low(1_000, 3_000, 0, false));
+    assert!(!low(1_000, 10_000, 0, false));
+    assert!(!low(1_000, 3_000, 10, true));
+    assert!(low(1_000, 3_000, 32, false));
+    assert!(low(1_000, 6_000, 1, false));
+    assert!(low(1_000, 6_000, 0, true));
+    assert!(!flush_due(0, 19_999, NORMAL_CREATED_FLUSH_INTERVAL_MS, 100, 0, true));
+    assert!(flush_due(0, 20_000, NORMAL_CREATED_FLUSH_INTERVAL_MS, 0, 0, true));
 }

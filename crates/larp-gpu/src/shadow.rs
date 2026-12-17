@@ -289,6 +289,9 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
+    if crate::host::low_ram_host() {
+        return None;
+    }
     let (least, most) = (CARD_LEAST, CARD_MOST);
     if size < least || size >= 1 << 30 {
         return None;
@@ -400,12 +403,26 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
     }
 }
 
+/// Ceiling for windows mapped in card memory (`GPU_UPLOAD`): 4,096 MB normally,
+/// capped to 1/4 of the card budget (at most 256 MiB, or 128 MiB if unknown) under
+/// `LARP_LOW_RAM_HOST=1`.
+fn window_mapped_limit(low_ram_host: bool, budget: Option<u64>) -> u64 {
+    if !low_ram_host {
+        return WINDOW_MAPPED_MOST;
+    }
+    budget.map_or(128 << 20, |b| (b / 4).min(256 << 20))
+}
+
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    let low_ram = crate::host::low_ram_host();
+    let figures = crate::cardmem::figures();
+    let limit = window_mapped_limit(low_ram, figures.map(|f| f.budget));
+    let vram_tight = low_ram && figures.is_some_and(|f| f.used + f.reserve() >= f.target());
+    let room = !vram_tight && crate::cardmem::may_place(size);
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > limit {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -743,23 +760,29 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
+/// Maximum total capacity (64 MiB normally, 16 MiB under `LARP_LOW_RAM_HOST=1`)
+/// and single-buffer ceiling retained in [`POOL`].
 const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
+const LOW_RAM_SNAPSHOT_POOL_KEPT: usize = 16 << 20;
 
 /// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
-/// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
-/// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
-/// [`POOL`]'s lock.
+/// single buffers larger than the pool ceiling, keeps at most 8 buffers (4 under
+/// `LARP_LOW_RAM_HOST=1`), and drops evictions outside [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
-    if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
+    let (pool_kept, max_count) = if crate::host::low_ram_host() {
+        (LOW_RAM_SNAPSHOT_POOL_KEPT, 4usize)
+    } else {
+        (SNAPSHOT_POOL_KEPT, 8usize)
+    };
+    if v.capacity() == 0 || v.capacity() > pool_kept {
         return;
     }
     let dropped = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.push(v);
         pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-        let mut dropped = if pool.len() > 8 {
-            pool.drain(8..).collect::<Vec<_>>()
+        let mut dropped = if pool.len() > max_count {
+            pool.drain(max_count..).collect::<Vec<_>>()
         } else {
             Vec::new()
         };
@@ -767,7 +790,7 @@ fn give_back(v: Vec<u8>) {
         let mut i = 0;
         while i < pool.len() {
             let next = total.saturating_add(pool[i].capacity());
-            if next <= SNAPSHOT_POOL_KEPT {
+            if next <= pool_kept {
                 total = next;
                 i += 1;
             } else {
@@ -1530,6 +1553,8 @@ fn piece_at(start: usize, len: usize, piece: usize) -> (usize, usize) {
 /// Copies of windows outside buffers let go since the start, and their
 /// bytes.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Idle mirrored title-buffer copies evicted under `LARP_LOW_RAM_HOST=1` and their bytes.
+static LET_GO_BUFFERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// For the memory line: the windows let go since the start and their
 /// bytes, and of the bytes of the windows alive, how many lie between the
@@ -1595,34 +1620,76 @@ pub(crate) fn window_use() -> [u64; 7] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+/// Effective `(idle_ms, vram_idle_ms, idle_frames)` thresholds for evicting idle
+/// `Shadow` copies under `let_go_idle`.
+fn idle_eviction_limits(low_ram_host: bool, vram_tight: bool, base_idle_ms: u64) -> (u64, u64, u64) {
+    if !low_ram_host {
+        let vram_idle_ms = if vram_tight { base_idle_ms.min(2_000) } else { base_idle_ms };
+        return (base_idle_ms, vram_idle_ms, 4);
+    }
+    if vram_tight {
+        (base_idle_ms.min(1_000), base_idle_ms.min(500), 2)
+    } else {
+        (base_idle_ms.min(3_000), base_idle_ms.min(1_500), 3)
+    }
+}
+
+/// Whether a registered `BUFFERS` `Entry` holds an idle mirrored `Shadow` copy that can
+/// safely be evicted (re-created from title memory if ever accessed again).
+fn evictable_buffer_copy(e: &Entry, idle_ms: u64, vram_idle_ms: u64, idle_frames: u64) -> bool {
+    if e.taken || e.object.as_ref().is_some_and(|o| o.in_class()) {
+        return false;
+    }
+    let Some(s) = e.shadow.as_ref() else {
+        return false;
+    };
+    let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+    let card_idle = s.card.as_ref().is_none_or(|c| {
+        crate::host::references(&c.staging) == 1
+            && c.dirty.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    });
+    !s.owned
+        && !s.fed
+        && s.uploaded.is_none()
+        && s.readback.is_none()
+        && !s.taken
+        && !s.pieces
+        && Arc::strong_count(s) == 1
+        && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, idle_frames)
+        && crate::host::references(&s.buffer) == 1
+        && !s.writes_pending()
+        && card_idle
+}
+
 pub(crate) fn let_go_idle() {
-    const IDLE_FRAMES: u64 = 4;
+    let low_ram = crate::host::low_ram_host();
+    let base_idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    // With the card's memory at its target, a window whose copy is in
+    // it goes after the shortest wait, whatever the PC's memory says.
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let (idle_ms, vram_idle_ms, idle_frames) = idle_eviction_limits(low_ram, vram_tight, base_idle_ms);
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
+            Vec::new()
+        } else {
+            let idle: Vec<(u64, u64)> = map
+                .iter()
+                .filter(|(_, s)| {
+                    // A window of memory the GPU owns holds its bytes alone:
+                    // kept.
+                    let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+                    !s.owned
+                        && Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, idle_frames)
+                        && crate::host::references(&s.buffer) == 1
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            idle.into_iter().filter_map(|key| map.remove(&key)).collect()
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -1636,6 +1703,50 @@ pub(crate) fn let_go_idle() {
         // Hand off release-only Shadow drop to bounded larp-reaper once
         // in-flight submissions complete (never blocks the submit thread).
         crate::host::retire_release(shadow.len as usize, shadow);
+    }
+
+    if !low_ram {
+        return;
+    }
+    let candidates: Vec<(u64, usize)> = {
+        let map = buffers();
+        map.iter()
+            .filter(|(_, e)| evictable_buffer_copy(e, idle_ms, vram_idle_ms, idle_frames))
+            .map(|(k, _)| *k)
+            .collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let gone_buffers: Vec<Arc<Shadow>> = {
+        let mut map = buffers_mut();
+        let mut dropped = Vec::new();
+        for key in candidates {
+            let Some(e) = map.get_mut(&key) else {
+                continue;
+            };
+            if evictable_buffer_copy(e, idle_ms, vram_idle_ms, idle_frames)
+                && let Some(s) = e.shadow.take()
+            {
+                crate::descriptor::stage::changed(key.0, e.end);
+                dropped.push(s);
+            }
+        }
+        dropped
+    };
+    if !gone_buffers.is_empty() {
+        let (went, bytes) = (gone_buffers.len(), gone_buffers.iter().map(|s| s.len).sum::<u64>());
+        crate::host::trail(|| {
+            format!(
+                "sweep: {went} idle host copies of title buffers let go ({} MB) under LARP_LOW_RAM_HOST",
+                bytes >> 20
+            )
+        });
+        for shadow in gone_buffers {
+            LET_GO_BUFFERS[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO_BUFFERS[1].fetch_add(shadow.len, Ordering::Relaxed);
+            crate::host::retire_release(shadow.len as usize, shadow);
+        }
     }
 }
 
@@ -1713,6 +1824,14 @@ pub(crate) fn memory_line() {
         LET_GO[0].load(Ordering::Relaxed),
         LET_GO[1].load(Ordering::Relaxed) >> 20,
     );
+    let evicted_buffers = LET_GO_BUFFERS[0].load(Ordering::Relaxed);
+    if evicted_buffers > 0 {
+        tracing::info!(
+            "  idle mirrored title-buffer copies evicted under LARP_LOW_RAM_HOST: {} let go so far {} MB",
+            evicted_buffers,
+            LET_GO_BUFFERS[1].load(Ordering::Relaxed) >> 20,
+        );
+    }
     tracing::info!(
         "  copies numbered for shaders that read title memory by address {} alive {} MB, {} of them {} MB named by \
          none lately, {} held by nothing else let go so far {} MB",
@@ -1808,6 +1927,16 @@ impl Shadow {
     pub(crate) fn used_again(&self) {
         if self.window {
             crate::host::note_used(&self.used);
+        } else if crate::host::low_ram_host()
+            && !self.owned
+            && !self.fed
+            && self.uploaded.is_none()
+            && self.readback.is_none()
+        {
+            let frame = crate::frame::current();
+            if (self.used.load(Ordering::Relaxed) >> 32) != frame {
+                crate::host::note_used(&self.used);
+            }
         }
     }
 
@@ -4506,6 +4635,17 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     Some(_) if shadow.uploaded.is_some() => {}
                     _ => {
                         note_small(shadow);
+                        if crate::host::low_ram_host()
+                            && !shadow.owned
+                            && !shadow.fed
+                            && shadow.uploaded.is_none()
+                            && shadow.readback.is_none()
+                        {
+                            let frame = crate::frame::current();
+                            if (shadow.used.load(Ordering::Relaxed) >> 32) != frame {
+                                crate::host::note_used(&shadow.used);
+                            }
+                        }
                         return Some(shadow.clone());
                     }
                 }
@@ -5222,5 +5362,20 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+
+    #[test]
+    fn low_ram_host_tightens_window_limit_and_idle_eviction() {
+        use super::{WINDOW_MAPPED_MOST, idle_eviction_limits, window_mapped_limit};
+        const MIB: u64 = 1 << 20;
+        assert_eq!(window_mapped_limit(false, Some(1024 * MIB)), WINDOW_MAPPED_MOST);
+        assert_eq!(window_mapped_limit(true, Some(1024 * MIB)), 256 * MIB);
+        assert_eq!(window_mapped_limit(true, Some(512 * MIB)), 128 * MIB);
+        assert_eq!(window_mapped_limit(true, None), 128 * MIB);
+
+        assert_eq!(idle_eviction_limits(false, false, 10_000), (10_000, 10_000, 4));
+        assert_eq!(idle_eviction_limits(false, true, 10_000), (10_000, 2_000, 4));
+        assert_eq!(idle_eviction_limits(true, false, 10_000), (3_000, 1_500, 3));
+        assert_eq!(idle_eviction_limits(true, true, 10_000), (1_000, 500, 2));
     }
 }

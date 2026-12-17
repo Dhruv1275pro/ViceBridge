@@ -340,6 +340,14 @@ pub(super) fn missing_wide_variants() -> usize {
         .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
 }
 
+/// Whether any active shader replacement reads the positions' pool (`u<SLOT_POOL> space1`).
+pub(crate) fn any_reads_positions() -> bool {
+    FOLDER
+        .get()
+        .and_then(|folder| folder.as_ref().ok())
+        .is_some_and(|files| files.values().any(reads_positions))
+}
+
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the
 /// first that exists of [`candidates`].
