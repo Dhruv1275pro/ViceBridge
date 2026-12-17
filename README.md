@@ -4,7 +4,7 @@
 ViceBridge is a compatibility layer (forked from **AURA / larp**) with extra fallbacks so Xbox Series titles can run on **Windows**, **Apple Silicon Macs** (via Wine + D3DMetal), and **Linux** (via Wine / Proton).
 
 > **Current Status:** Experimental macOS bring-up is active.  
-> On an 8 GB MacBook Air, ViceBridge launches the title cleanly, displays the **F10 settings menu**, renders the **Account Picker and loading artwork at 60 fps**, and reaches world entry before hitting macOS's 8 GB unified-memory ceiling. Audio is currently muted on Wine 7.7, and world-entry memory stability is the active focus.  
+> On an 8 GB MacBook Air, ViceBridge launches the title cleanly, displays the **F10 settings menu**, renders the **Account Picker and loading artwork at 60 fps**, and has reached **live 3D in-game rendering** (nighttime city skyline, character silhouette, foliage, and world geometry). Audio is currently muted on Wine 7.7, and 8 GB unified-memory stability / shader completeness in 3D scenes are the active focus.  
 >
 > *ViceBridge contains no game files, copyrighted assets, or third-party proprietary DLLs—you must supply your own legally obtained title files.*
 
@@ -14,7 +14,7 @@ ViceBridge is a compatibility layer (forked from **AURA / larp**) with extra fal
 
 | Platform | How it Runs | Current Status |
 |---|---|---|
-| **macOS (Apple Silicon)** | Wine 7.7 + Rosetta 2 + D3DMetal | **60 fps** menus & loading artwork, **F10 UI**, keyboard/mouse input, reaches world-entry draws (`4,600+ draws/frame`); **audio muted** and **8 GB memory ceiling** at world entry |
+| **macOS (Apple Silicon)** | Wine 7.7 + Rosetta 2 + D3DMetal | **60 fps** menus & loading artwork, **F10 UI**, keyboard/mouse input, **3D in-game scene reached** (character/foliage/skyline); **audio muted**, partial/no-op shaders & **8 GB memory ceiling** in 3D |
 | **Windows 10/11 (x64)** | Native DirectX 12 | Builds in CI; runtime behavior untested in this fork |
 | **Linux (x64)** | Wine / Proton + VKD3D-Proton | Supported by upstream base; untested in this fork |
 
@@ -46,7 +46,7 @@ ViceBridge adds:
 * **Memory Mapping & CPU Emulation:** Passes early `System Init` via `xmem` legacy `MEM_RESERVE` + placeholder split/coalesce emulation, `LARP_WC_DEMAND=0`, `LARP_WRITE_WATCH=0`, and runtime instruction patches (`extrq`/`insertq`, `clzero`, `monitorx`/`mwaitx`).
 * **D3D12 / D3DMetal Presentation & F10 Settings:** Initializes the D3D12 device with legacy barriers/resources, opens the `1280x720` swapchain cleanly, and runs the **F10 Settings overlay** with live keyboard navigation at **60 fps (`16.7 ms/frame`)**.
 * **UI, Account Picker & Full-Color Artwork:** With the SM `5_1 → 5_0/4_0` shader fallback in `host::compile` (plus `d3dcompiler_47`), `planes.rs` present planes compile without `0x80004001`, rendering the **Account Picker** prompt and **full-color loading artwork** (`10 draws/frame`, `60 fps`).
-* **Render Phases & World Entry Reached:** Completes `pipelines: the title's render phases are built`, enables mesh shaders (`mesh shaders supported=true`), applies software-RT shader replacements (`shader-replace-softrt`), and enters live world frames (**frame `8282` at `1,710 → 4,609 draws/frame`**; later test reached **frame `10482`**).
+* **Render Phases & Live 3D World Reached:** Completes `pipelines: the title's render phases are built`, enables mesh shaders (`mesh shaders supported=true`), applies software-RT shader replacements (`shader-replace-softrt`), and enters live 3D gameplay frames—rendering the nighttime city skyline, character silhouette, chain-link fence, trees/foliage, and lighting on an 8 GB MacBook Air (**frames `12386–12389+`**, `905` PSOs compiled in play on `5a0d7c2` without crashing).
 * **On-Demand Pipeline Thermal/Startup Relief:** `LARP_LAZY_PIPELINES=1` bypasses the `50,503`-pipeline upfront compile (~150 pipelines/min before stopping at `4500/50503` at 97°C), keeping loading/menu CPU temps around **~60°C** until world entry.
 
 ### Known Issues & Active Bottlenecks
@@ -56,7 +56,7 @@ ViceBridge adds:
   * *Important note:* Lowering `--stream-budget` *with* `LARP_STREAM_KEEP_POOL=0` locks the streaming pool at its ceiling (~46,600 refusals/min via `LARP_PAGER_BACKOFF`) and stalls loading indefinitely; keep `LARP_STREAM_KEEP_POOL` at its default (`1`).
 * **Concurrent Metal Shader Compilation (`XPC_ERROR_CONNECTION_INTERRUPTED`):**
   * Entering frame `8282`/`10482` compiles `~1,000+` mesh/pixel/compute PSOs across background workers plus up to 8 title command-list recording threads (`make_here`) simultaneously, crashing Apple's `MTLCompilerService` XPC (`AGXMetal13_3 Code=2`, marking PSOs as no-op) and spiking memory.
-  * *Mitigation added:* `pipeline/blobs.rs` now serializes `Create*PipelineState` calls via `compile_guard` on low-memory (`<= 12 GiB`) Wine hosts, and `pipeline/make.rs` defaults `<= 10 GiB` Wine hosts to `1` pipeline worker (combined with `LARP_SUBRENDER_WORKERS=5` and `LARP_PIPELINE_BLOBS_MEMORY_MB=128`).
+  * *Mitigation (`5a0d7c2`):* `pipeline/blobs.rs` serializes `Create*PipelineState` calls via `compile_guard` on low-memory (`<= 12 GiB`) Wine hosts, and `pipeline/make.rs` defaults `<= 10 GiB` Wine hosts to `1` pipeline worker (combined with `LARP_SUBRENDER_WORKERS=5` and `LARP_PIPELINE_BLOBS_MEMORY_MB=128`). This prevented the `10482` crash and carried cleanly to `687` PSOs (`1` XPC interrupt) before Metal hit `kIOGPUCommandBufferCallbackErrorOutOfMemory` at `2977 MB` card usage, after which later PSOs (`838–1004`) timed out as `no-op` (producing magenta/silhouette passes).
   * Separate shader incompatibility: a subset of shaders hit `AGXMetal13_3 Code=3 ("Unsupported i64 atomic operation for given target.")` and are marked no-op by D3DMetal.
 * **Pipeline Disk Cache Persistence:** D3DMetal does not currently return cached driver blobs from `ID3D12PipelineState::GetCachedBlob` (`cache/pipelines/` retains no host blobs between runs).
 * **Audio (Muted on Wine 7.7):** Audio packet decoding runs (`first packet decoded`) and standard WASAPI (`IAudioClient`) probes succeed, but `ISpatialAudioClient::IsAudioObjectFormatSupported` returns `E_NOTIMPL` (`0x80004001`), leaving output silent until an `ISpatialAudioClient` → `IAudioClient` fallback is implemented or Wine adds spatial audio support.
