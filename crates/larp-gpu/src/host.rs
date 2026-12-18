@@ -3606,6 +3606,8 @@ pub(crate) struct HostList {
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
+    /// Per-list draw/dispatch and pipeline execution counts for `LARP_PROFILE_SLOW_GPU=1`.
+    slow_stats: Mutex<SlowListStats>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -4240,6 +4242,104 @@ static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 fn timing_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_GPU_TIMING"))
+}
+
+/// `LARP_PROFILE_SLOW_GPU=1`: opt-in slow GPU submission profiling (cached once
+/// per run, default off). Logs a compact rate-limited summary whenever a
+/// submission takes longer than [`SLOW_GPU_THRESHOLD`] from submit to fence
+/// completion.
+pub(crate) fn slow_gpu_profile_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_PROFILE_SLOW_GPU"))
+}
+
+const SLOW_GPU_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(200);
+const SLOW_GPU_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[derive(Default)]
+struct SlowListStats {
+    draws: u32,
+    dispatches: u32,
+    pipelines: FastMap<usize, (String, u32)>,
+}
+
+fn top_slow_pipelines(
+    counts: std::collections::HashMap<String, u32>,
+    limit: usize,
+) -> Vec<(String, u32)> {
+    let mut items: Vec<(String, u32)> = counts.into_iter().collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    items.truncate(limit);
+    items
+}
+
+fn should_log_slow_gpu(
+    state: &mut Option<(std::time::Instant, u64)>,
+    now: std::time::Instant,
+    interval: std::time::Duration,
+) -> Option<u64> {
+    match state {
+        Some((last, skipped)) if now.saturating_duration_since(*last) < interval => {
+            *skipped += 1;
+            None
+        }
+        _ => {
+            let skipped = state.as_ref().map_or(0, |(_, n)| *n);
+            *state = Some((now, 0));
+            Some(skipped)
+        }
+    }
+}
+
+fn report_slow_gpu_submission(elapsed: std::time::Duration, queue: usize, runs: &[&HostList]) {
+    if !slow_gpu_profile_on() || elapsed <= SLOW_GPU_THRESHOLD {
+        return;
+    }
+    static LAST_LOG: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let skipped = {
+        let mut state = LAST_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(skipped) =
+            should_log_slow_gpu(&mut state, std::time::Instant::now(), SLOW_GPU_LOG_INTERVAL)
+        else {
+            return;
+        };
+        skipped
+    };
+    let mut draws: u64 = 0;
+    let mut dispatches: u64 = 0;
+    let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for run in runs {
+        let slow = run.slow_stats.lock().unwrap_or_else(|e| e.into_inner());
+        draws += u64::from(slow.draws);
+        dispatches += u64::from(slow.dispatches);
+        for (label, count) in slow.pipelines.values() {
+            *counts.entry(label.clone()).or_insert(0) += *count;
+        }
+    }
+    let top = top_slow_pipelines(counts, 5);
+    let top_text = if top.is_empty() {
+        if runs.is_empty() {
+            "none (present/internal)".to_owned()
+        } else {
+            "none".to_owned()
+        }
+    } else {
+        top.iter()
+            .map(|(label, count)| format!("{count}x {label}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let queue_kind = if queue == crate::queues::COMPUTE { "compute" } else { "graphics" };
+    tracing::info!(
+        ms = format_args!("{:.1}", elapsed.as_secs_f64() * 1e3),
+        queue = queue_kind,
+        lists = runs.len(),
+        draws,
+        dispatches,
+        skipped_slow = skipped,
+        top_pipelines = %top_text,
+        "gpu (LARP_PROFILE_SLOW_GPU): slow submission"
+    );
 }
 
 /// [`timing_on`] for the other modules.
@@ -5703,6 +5803,8 @@ struct Sent {
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
     sent_at: crate::cardzones::Sending,
+    /// Host submission timestamp when `LARP_PROFILE_SLOW_GPU=1`.
+    submitted_at: Option<std::time::Instant>,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -5726,6 +5828,8 @@ struct Flight {
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
     sent_at: crate::cardzones::Sending,
+    /// As [`Sent`]'s.
+    submitted_at: Option<std::time::Instant>,
 }
 
 impl Flight {
@@ -7478,6 +7582,7 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut last_landed: [Option<std::time::Instant>; 2] = [None, None];
     loop {
         let next = {
             let mut line = line();
@@ -7515,7 +7620,7 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => host.relay_land(items, &mut fetch, &mut last_landed),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -8178,6 +8283,7 @@ impl Host {
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
+                slow_stats: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -10167,7 +10273,12 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(
+        &self,
+        items: Vec<Late>,
+        fetch: &mut Option<RelayFetch>,
+        last_landed: &mut [Option<std::time::Instant>; 2],
+    ) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
@@ -10198,6 +10309,24 @@ impl Host {
                         self.removal_data(&runs),
                         last_notes(&runs)
                     ));
+                }
+                if slow_gpu_profile_on() {
+                    for flight in &flights {
+                        if let Some(submitted_at) = flight.submitted_at {
+                            let start = last_landed[flight.queue]
+                                .map_or(submitted_at, |prev| submitted_at.max(prev));
+                            let elapsed = landing.saturating_duration_since(start);
+                            last_landed[flight.queue] = Some(landing);
+                            if elapsed > SLOW_GPU_THRESHOLD {
+                                let runs: Vec<&HostList> = flight
+                                    .order
+                                    .iter()
+                                    .map(|&i| flight.lists[i].host())
+                                    .collect();
+                                report_slow_gpu_submission(elapsed, flight.queue, &runs);
+                            }
+                        }
+                    }
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
@@ -10979,6 +11108,7 @@ impl Host {
                     touch: sent.touch,
                     layers: sent.layers,
                     sent_at: sent.sent_at,
+                    submitted_at: sent.submitted_at,
                 }));
                 items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             }
@@ -11035,6 +11165,7 @@ impl Host {
             }
             self.graphics_lists(&touch, 0);
         }
+        let submitted_at = slow_gpu_profile_on().then(std::time::Instant::now);
         let fence = crate::submitzones::host(|| {
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
         });
@@ -11065,6 +11196,7 @@ impl Host {
                 touch: Some(FlightTouch::Ready(Box::new(touch))),
                 layers,
                 sent_at,
+                submitted_at,
             }));
             low_ram_wine && line.congested(max_lists, max_flights)
         };
@@ -11555,6 +11687,7 @@ impl Host {
         };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            let submitted_at = slow_gpu_profile_on().then(std::time::Instant::now);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -11625,6 +11758,7 @@ impl Host {
                 touch,
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
+                submitted_at,
             };
             working(was_working);
             return Some((submitted, sent));
@@ -11690,6 +11824,20 @@ impl Host {
                         }
                         stood(started);
                         working(true);
+                        if slow_gpu_profile_on() {
+                            let elapsed = started.elapsed();
+                            if elapsed > SLOW_GPU_THRESHOLD {
+                                #[cfg(feature = "diagnostics")]
+                                let group_runs = if timing_on() { &runs[i..=i] } else { runs };
+                                #[cfg(not(feature = "diagnostics"))]
+                                let group_runs = runs;
+                                report_slow_gpu_submission(
+                                    elapsed,
+                                    crate::queues::GRAPHICS,
+                                    group_runs,
+                                );
+                            }
+                        }
                     }
                     // Not sent, or sent and not waited for: what follows
                     // counts this submission finished, and what it retired
@@ -12298,6 +12446,12 @@ impl HostList {
             (c.1, c.2) = (0, false);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if slow_gpu_profile_on() {
+            let mut slow = self.slow_stats.lock().unwrap_or_else(|e| e.into_inner());
+            slow.draws = 0;
+            slow.dispatches = 0;
+            slow.pipelines.clear();
+        }
         self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -12858,6 +13012,32 @@ impl HostList {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
+        }
+    }
+
+    /// Notes one executed draw or dispatch on `pso_key` / `label` for `LARP_PROFILE_SLOW_GPU=1`.
+    pub(crate) fn note_slow_gpu_raw(&self, pso_key: usize, label: &str, draw: bool) {
+        if !slow_gpu_profile_on() {
+            return;
+        }
+        let mut slow = self.slow_stats.lock().unwrap_or_else(|e| e.into_inner());
+        if draw {
+            slow.draws += 1;
+        } else {
+            slow.dispatches += 1;
+        }
+        match slow.pipelines.get_mut(&pso_key) {
+            Some((_, count)) => *count += 1,
+            None => {
+                slow.pipelines.insert(pso_key, (label.to_owned(), 1));
+            }
+        }
+    }
+
+    /// Notes one executed draw or dispatch on `p` for `LARP_PROFILE_SLOW_GPU=1`.
+    pub(crate) fn note_slow_gpu(&self, p: &crate::pipeline::HostPipeline, draw: bool) {
+        if slow_gpu_profile_on() {
+            self.note_slow_gpu_raw(p.pso.as_raw() as usize, p.slow_gpu_label(), draw);
         }
     }
 
@@ -19894,6 +20074,7 @@ pub(crate) mod pix_test_support {
             behind: OnceLock::new(),
             leases: Mutex::new([None, None, None]),
             pipelines: Mutex::default(),
+            slow_stats: Mutex::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
@@ -20069,5 +20250,44 @@ mod fault_address_tests {
         assert_eq!(names(fallback_shader_targets("ps_5_1")), ["ps_5_0", "ps_4_0"]);
         assert_eq!(names(fallback_shader_targets("cs_5_1")), ["cs_5_0", "cs_4_0"]);
         assert!(names(fallback_shader_targets("vs_5_0")).is_empty());
+    }
+
+    #[test]
+    fn slow_gpu_top_pipelines_and_rate_limiter_behave_cleanly() {
+        let mut counts = std::collections::HashMap::new();
+        counts.insert("a".to_owned(), 3);
+        counts.insert("b".to_owned(), 10);
+        counts.insert("c".to_owned(), 10);
+        counts.insert("d".to_owned(), 7);
+        counts.insert("e".to_owned(), 2);
+        counts.insert("f".to_owned(), 1);
+        counts.insert("g".to_owned(), 5);
+        assert_eq!(
+            top_slow_pipelines(counts, 5),
+            vec![
+                ("b".to_owned(), 10),
+                ("c".to_owned(), 10),
+                ("d".to_owned(), 7),
+                ("g".to_owned(), 5),
+                ("a".to_owned(), 3),
+            ]
+        );
+
+        let t0 = std::time::Instant::now();
+        let interval = std::time::Duration::from_secs(3);
+        let mut state = None;
+        assert_eq!(should_log_slow_gpu(&mut state, t0, interval), Some(0));
+        assert_eq!(
+            should_log_slow_gpu(&mut state, t0 + std::time::Duration::from_secs(1), interval),
+            None
+        );
+        assert_eq!(
+            should_log_slow_gpu(&mut state, t0 + std::time::Duration::from_secs(2), interval),
+            None
+        );
+        assert_eq!(
+            should_log_slow_gpu(&mut state, t0 + std::time::Duration::from_secs(3), interval),
+            Some(2)
+        );
     }
 }

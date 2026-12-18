@@ -429,6 +429,8 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// Bound PSO pointer and compact label when `LARP_PROFILE_SLOW_GPU=1`.
+    slow_gpu_bound: Option<(usize, String)>,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -2387,6 +2389,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            slow_gpu_bound,
             host_roots,
             sent: _,
             host_heaps,
@@ -2449,6 +2452,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *slow_gpu_bound = None;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -3392,6 +3396,14 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        if crate::host::slow_gpu_profile_on()
+            && self
+                .slow_gpu_bound
+                .as_ref()
+                .is_none_or(|(pso, _)| *pso != p.pso.as_raw() as usize)
+        {
+            self.slow_gpu_bound = Some((p.pso.as_raw() as usize, p.slow_gpu_label().to_owned()));
+        }
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -4267,6 +4279,14 @@ impl State {
         stores
     }
 
+    fn note_slow_draw(&self, list: &HostList) {
+        if crate::host::slow_gpu_profile_on()
+            && let Some((pso_key, label)) = self.slow_gpu_bound.as_ref()
+        {
+            list.note_slow_gpu_raw(*pso_key, label, true);
+        }
+    }
+
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
@@ -4347,6 +4367,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        list.note_slow_gpu(p, false);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient_rdna1::on()
         {
@@ -5252,6 +5273,7 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
+                    self.note_slow_draw(list);
                     true
                 }
                 Err(_) => false,
@@ -6651,6 +6673,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.note_slow_draw(list);
         }
         self.queried(list, ran);
         if !ran {
@@ -6951,6 +6974,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.note_slow_draw(list);
         }
         self.queried(list, ran);
         if !ran {
@@ -7183,6 +7207,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            list.note_slow_gpu(p, false);
             // Missed reflection rays (`CS_RayMiss_de6b91a6`) run only through
             // ExecuteIndirect: capped here so glossy floors indoors do not
             // reflect full outdoor sky without RT (from Larp-Fall v3.0.0).
@@ -7194,6 +7219,7 @@ impl State {
             }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.note_slow_gpu(p, true);
         }
         true
     }

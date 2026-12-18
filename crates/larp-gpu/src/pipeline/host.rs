@@ -585,6 +585,8 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Compact pipeline summary for `LARP_PROFILE_SLOW_GPU=1`.
+    slow_label: std::sync::OnceLock<String>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -640,6 +642,26 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    /// Compact summary of pipeline kind, stage hashes, and RT flags for `LARP_PROFILE_SLOW_GPU=1`.
+    pub(crate) fn slow_gpu_label(&self) -> &str {
+        self.slow_label.get_or_init(|| {
+            format_slow_gpu_label(
+                self.compute,
+                self.mesh,
+                self.stages.iter().map(|s| {
+                    (
+                        s.shader.stage,
+                        s.shader.hash.as_str(),
+                        s.plan.structures,
+                        s.heap_structures,
+                        s.walks_listed,
+                        s.plan.memory,
+                    )
+                }),
+            )
+        })
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
@@ -899,6 +921,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                slow_label: std::sync::OnceLock::new(),
             });
         }
         let Some(g) = g else {
@@ -956,6 +979,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                slow_label: std::sync::OnceLock::new(),
             });
         }
 
@@ -1082,6 +1106,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            slow_label: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1559,6 +1584,43 @@ mod cache_tests {
     }
 }
 
+fn format_slow_gpu_label<'a>(
+    compute: bool,
+    mesh: bool,
+    stages: impl Iterator<Item = (&'static str, &'a str, bool, bool, bool, bool)>,
+) -> String {
+    let kind = if compute {
+        "compute"
+    } else if mesh {
+        "mesh"
+    } else {
+        "vertex/pixel"
+    };
+    let mut parts = Vec::new();
+    let (mut host_rt, mut walks_listed, mut slot_memory) = (false, false, false);
+    for (stage, hash, structures, heap_structures, walks, memory) in stages {
+        parts.push(format!("{stage}:{hash}"));
+        host_rt |= structures || heap_structures;
+        walks_listed |= walks;
+        slot_memory |= memory && !structures;
+    }
+    let mut rt_tags = Vec::new();
+    if host_rt {
+        rt_tags.push("rt:host");
+    }
+    if walks_listed {
+        rt_tags.push("rt:walks-listed");
+    }
+    if slot_memory {
+        rt_tags.push("rt:slot-memory");
+    }
+    if rt_tags.is_empty() {
+        format!("{kind}({})", parts.join(","))
+    } else {
+        format!("{kind}({})[{}]", parts.join(","), rt_tags.join(","))
+    }
+}
+
 #[cfg(test)]
 mod quad_mask_tests {
     use super::*;
@@ -1608,5 +1670,41 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+
+    #[test]
+    fn format_slow_gpu_label_tags_kind_and_rt_paths() {
+        assert_eq!(
+            format_slow_gpu_label(
+                true,
+                false,
+                [("compute", "002e93a6cc2aa355", false, false, false, true)].into_iter(),
+            ),
+            "compute(compute:002e93a6cc2aa355)[rt:slot-memory]"
+        );
+        assert_eq!(
+            format_slow_gpu_label(
+                false,
+                true,
+                [
+                    ("mesh", "aaaa111122223333", false, false, false, false),
+                    ("pixel", "bbbb444455556666", false, false, false, false),
+                ]
+                .into_iter(),
+            ),
+            "mesh(mesh:aaaa111122223333,pixel:bbbb444455556666)"
+        );
+        assert_eq!(
+            format_slow_gpu_label(
+                false,
+                false,
+                [
+                    ("vertex", "1111222233334444", false, false, false, false),
+                    ("pixel", "5555666677778888", true, false, true, true),
+                ]
+                .into_iter(),
+            ),
+            "vertex/pixel(vertex:1111222233334444,pixel:5555666677778888)[rt:host,rt:walks-listed]"
+        );
     }
 }
