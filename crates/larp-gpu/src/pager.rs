@@ -513,8 +513,8 @@ fn repaid(budget: u64, lowered: u64, used: u64) -> u64 {
 ///   temporarily lending up to `own` during `STREAMING_PAUSE`).
 /// - Explicit `LARP_STREAM_KEEP_POOL=1|on` always keeps `own`.
 /// - When `LARP_STREAM_KEEP_POOL` is unset and `LARP_LOW_RAM_HOST=1`, shrinks `own` (3,977 MB)
-///   to `asked` (if `--stream-budget` was set) or a safe host-RAM floor (`3/16` of physical RAM,
-///   ~1,535 MB on 8 GB) while category budgets stay at `asked` (341 MB) and `LARP_STREAM_LOAN`
+///   to `asked` (if `--stream-budget` was set) or a safe host-RAM floor (`1/4` of physical RAM,
+///   ~2,048 MB on 8 GB) while category budgets stay at `asked` (341 MB) and `LARP_STREAM_LOAN`
 ///   prevents pause deadlocks.
 fn pool_budget_plan(
     asked: u64,
@@ -533,7 +533,7 @@ fn pool_budget_plan(
     let target = if explicit_stream_budget || host_ram == 0 {
         asked
     } else {
-        let floor = ((host_ram * 3 / 16) & !0xFFFF).max(512 << 20);
+        let floor = ((host_ram / 4) & !0xFFFF).max(512 << 20);
         asked.max(floor) & !0xFFFF
     };
     (target < own).then_some(target)
@@ -1548,8 +1548,8 @@ mod tests {
         assert_eq!(pool_budget_plan(asked, own, false, Some(" off "), true, air_8g), Some(asked));
         // Explicit LARP_STREAM_KEEP_POOL=1 overrides LARP_LOW_RAM_HOST.
         assert_eq!(pool_budget_plan(asked, own, false, Some("1"), true, air_8g), None);
-        // LARP_LOW_RAM_HOST=1 with unset env shrinks 3977 MB pool to ~1535 MB (~2442 MB saved).
-        let expected_floor = ((air_8g * 3 / 16) & !0xFFFF).max(512 << 20);
+        // LARP_LOW_RAM_HOST=1 with unset env shrinks 3977 MB pool to ~2048 MB (~1929 MB saved).
+        let expected_floor = ((air_8g / 4) & !0xFFFF).max(512 << 20);
         assert_eq!(pool_budget_plan(asked, own, false, None, true, air_8g), Some(expected_floor));
         // Explicit --stream-budget honors asked directly under LARP_LOW_RAM_HOST=1.
         assert_eq!(pool_budget_plan(asked, own, true, None, true, air_8g), Some(asked));

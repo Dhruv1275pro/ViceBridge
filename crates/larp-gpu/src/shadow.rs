@@ -1553,8 +1553,6 @@ fn piece_at(start: usize, len: usize, piece: usize) -> (usize, usize) {
 /// Copies of windows outside buffers let go since the start, and their
 /// bytes.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// Idle mirrored title-buffer copies evicted under `LARP_LOW_RAM_HOST=1` and their bytes.
-static LET_GO_BUFFERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// For the memory line: the windows let go since the start and their
 /// bytes, and of the bytes of the windows alive, how many lie between the
@@ -1634,33 +1632,6 @@ fn idle_eviction_limits(low_ram_host: bool, vram_tight: bool, base_idle_ms: u64)
     }
 }
 
-/// Whether a registered `BUFFERS` `Entry` holds an idle mirrored `Shadow` copy that can
-/// safely be evicted (re-created from title memory if ever accessed again).
-fn evictable_buffer_copy(e: &Entry, idle_ms: u64, vram_idle_ms: u64, idle_frames: u64) -> bool {
-    if e.taken || e.object.as_ref().is_some_and(|o| o.in_class()) {
-        return false;
-    }
-    let Some(s) = e.shadow.as_ref() else {
-        return false;
-    };
-    let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-    let card_idle = s.card.as_ref().is_none_or(|c| {
-        crate::host::references(&c.staging) == 1
-            && c.dirty.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-    });
-    !s.owned
-        && !s.fed
-        && s.uploaded.is_none()
-        && s.readback.is_none()
-        && !s.taken
-        && !s.pieces
-        && Arc::strong_count(s) == 1
-        && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, idle_frames)
-        && crate::host::references(&s.buffer) == 1
-        && !s.writes_pending()
-        && card_idle
-}
-
 pub(crate) fn let_go_idle() {
     let low_ram = crate::host::low_ram_host();
     let base_idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
@@ -1704,50 +1675,9 @@ pub(crate) fn let_go_idle() {
         // in-flight submissions complete (never blocks the submit thread).
         crate::host::retire_release(shadow.len as usize, shadow);
     }
-
-    if !low_ram {
-        return;
-    }
-    let candidates: Vec<(u64, usize)> = {
-        let map = buffers();
-        map.iter()
-            .filter(|(_, e)| evictable_buffer_copy(e, idle_ms, vram_idle_ms, idle_frames))
-            .map(|(k, _)| *k)
-            .collect()
-    };
-    if candidates.is_empty() {
-        return;
-    }
-    let gone_buffers: Vec<Arc<Shadow>> = {
-        let mut map = buffers_mut();
-        let mut dropped = Vec::new();
-        for key in candidates {
-            let Some(e) = map.get_mut(&key) else {
-                continue;
-            };
-            if evictable_buffer_copy(e, idle_ms, vram_idle_ms, idle_frames)
-                && let Some(s) = e.shadow.take()
-            {
-                crate::descriptor::stage::changed(key.0, e.end);
-                dropped.push(s);
-            }
-        }
-        dropped
-    };
-    if !gone_buffers.is_empty() {
-        let (went, bytes) = (gone_buffers.len(), gone_buffers.iter().map(|s| s.len).sum::<u64>());
-        crate::host::trail(|| {
-            format!(
-                "sweep: {went} idle host copies of title buffers let go ({} MB) under LARP_LOW_RAM_HOST",
-                bytes >> 20
-            )
-        });
-        for shadow in gone_buffers {
-            LET_GO_BUFFERS[0].fetch_add(1, Ordering::Relaxed);
-            LET_GO_BUFFERS[1].fetch_add(shadow.len, Ordering::Relaxed);
-            crate::host::retire_release(shadow.len as usize, shadow);
-        }
-    }
+    // Mirrored entries in `BUFFERS` are never evicted here (even under
+    // `LARP_LOW_RAM_HOST=1`) because bindless descriptor table slots may still
+    // reference them across slow frames.
 }
 
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
@@ -1824,14 +1754,6 @@ pub(crate) fn memory_line() {
         LET_GO[0].load(Ordering::Relaxed),
         LET_GO[1].load(Ordering::Relaxed) >> 20,
     );
-    let evicted_buffers = LET_GO_BUFFERS[0].load(Ordering::Relaxed);
-    if evicted_buffers > 0 {
-        tracing::info!(
-            "  idle mirrored title-buffer copies evicted under LARP_LOW_RAM_HOST: {} let go so far {} MB",
-            evicted_buffers,
-            LET_GO_BUFFERS[1].load(Ordering::Relaxed) >> 20,
-        );
-    }
     tracing::info!(
         "  copies numbered for shaders that read title memory by address {} alive {} MB, {} of them {} MB named by \
          none lately, {} held by nothing else let go so far {} MB",
@@ -1927,16 +1849,6 @@ impl Shadow {
     pub(crate) fn used_again(&self) {
         if self.window {
             crate::host::note_used(&self.used);
-        } else if crate::host::low_ram_host()
-            && !self.owned
-            && !self.fed
-            && self.uploaded.is_none()
-            && self.readback.is_none()
-        {
-            let frame = crate::frame::current();
-            if (self.used.load(Ordering::Relaxed) >> 32) != frame {
-                crate::host::note_used(&self.used);
-            }
         }
     }
 
@@ -4635,17 +4547,6 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     Some(_) if shadow.uploaded.is_some() => {}
                     _ => {
                         note_small(shadow);
-                        if crate::host::low_ram_host()
-                            && !shadow.owned
-                            && !shadow.fed
-                            && shadow.uploaded.is_none()
-                            && shadow.readback.is_none()
-                        {
-                            let frame = crate::frame::current();
-                            if (shadow.used.load(Ordering::Relaxed) >> 32) != frame {
-                                crate::host::note_used(&shadow.used);
-                            }
-                        }
                         return Some(shadow.clone());
                     }
                 }

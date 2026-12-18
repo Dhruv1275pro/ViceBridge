@@ -1508,13 +1508,20 @@ fn lazy_pipelines() -> bool {
 
 const LOW_RAM_QUEUED_CAP: u64 = 128;
 
-fn should_cap_speculative_queue(
-    low_ram_host: bool,
-    blob_failed: u64,
-    waiting: u64,
-    is_world: bool,
-) -> bool {
-    low_ram_host && !is_world && blob_failed > 0 && waiting >= LOW_RAM_QUEUED_CAP
+fn should_cap_speculative_queue(low_ram_host: bool, priority: u8, waiting: u64) -> bool {
+    low_ram_host && priority != REQUESTED && waiting >= LOW_RAM_QUEUED_CAP
+}
+
+fn log_speculative_cap_once(waiting: u64) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            waiting,
+            blob_failed = super::blobs::blob_failed_count(),
+            cap = LOW_RAM_QUEUED_CAP,
+            "pipelines (LARP_LOW_RAM_HOST): capping speculative background queue; drawn pipelines still compile on demand"
+        );
+    }
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -1527,22 +1534,8 @@ fn queue(p: &Arc<Pending>) {
         return;
     }
     let waiting = WAITING.load(Ordering::Relaxed);
-    let blob_failed = super::blobs::blob_failed_count();
-    if should_cap_speculative_queue(
-        crate::host::low_ram_host(),
-        blob_failed,
-        waiting,
-        p.world.load(Ordering::Relaxed),
-    ) {
-        static LOGGED: AtomicBool = AtomicBool::new(false);
-        if !LOGGED.swap(true, Ordering::Relaxed) {
-            tracing::info!(
-                waiting,
-                blob_failed,
-                cap = LOW_RAM_QUEUED_CAP,
-                "pipelines (LARP_LOW_RAM_HOST): capping speculative background queue because host blobs are unavailable; drawn pipelines still compile on demand"
-            );
-        }
+    if should_cap_speculative_queue(crate::host::low_ram_host(), QUEUED, waiting) {
+        log_speculative_cap_once(waiting);
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -2246,6 +2239,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = WAITING.load(Ordering::Relaxed);
+    if should_cap_speculative_queue(crate::host::low_ram_host(), priority, waiting) {
+        log_speculative_cap_once(waiting);
+        return;
+    }
     if let Some(new) = queue.push(p, priority) {
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3225,11 +3223,11 @@ mod tests {
             resolved_worker_counts_for(true, Some(31), Some(2), 12, true),
             (2, 2)
         );
-        assert!(!should_cap_speculative_queue(false, 5, 1_200, false));
-        assert!(!should_cap_speculative_queue(true, 0, 1_200, false));
-        assert!(!should_cap_speculative_queue(true, 5, 127, false));
-        assert!(!should_cap_speculative_queue(true, 5, 1_200, true));
-        assert!(should_cap_speculative_queue(true, 1, 128, false));
+        assert!(!should_cap_speculative_queue(false, QUEUED, 1_200));
+        assert!(!should_cap_speculative_queue(true, REQUESTED, 1_200));
+        assert!(!should_cap_speculative_queue(true, QUEUED, 127));
+        assert!(should_cap_speculative_queue(true, QUEUED, 128));
+        assert!(should_cap_speculative_queue(true, QUEUED, 1_200));
     }
 
     #[test]
