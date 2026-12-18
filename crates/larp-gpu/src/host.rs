@@ -13035,7 +13035,7 @@ impl HostList {
     }
 
     /// Notes one executed draw or dispatch on `p` for `LARP_PROFILE_SLOW_GPU=1`.
-    pub(crate) fn note_slow_gpu(&self, p: &crate::pipeline::HostPipeline, draw: bool) {
+    pub(crate) fn note_slow_gpu(&self, p: &crate::pipeline::host::HostPipeline, draw: bool) {
         if slow_gpu_profile_on() {
             self.note_slow_gpu_raw(p.pso.as_raw() as usize, p.slow_gpu_label(), draw);
         }
