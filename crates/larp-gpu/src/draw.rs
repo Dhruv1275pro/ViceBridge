@@ -4368,6 +4368,7 @@ impl State {
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         list.note_slow_gpu(p, false);
+        list.note_slow_dispatch(x, y, z, false);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient_rdna1::on()
         {
@@ -7208,6 +7209,7 @@ impl State {
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             list.note_slow_gpu(p, false);
+            list.note_slow_dispatch(1, 1, 1, parts.is_some());
             // Missed reflection rays (`CS_RayMiss_de6b91a6`) run only through
             // ExecuteIndirect: capped here so glossy floors indoors do not
             // reflect full outdoor sky without RT (from Larp-Fall v3.0.0).

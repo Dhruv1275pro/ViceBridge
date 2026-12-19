@@ -231,6 +231,13 @@ extern "system" fn create_queue(
     )
 }
 
+/// `LARP_LOW_RAM_HOST=1`: opt-in low-RAM / unified-memory host tuning (cached once per run,
+/// default off).
+pub(crate) fn low_ram_host() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_LOW_RAM_HOST"))
+}
+
 fn staging_override() -> Option<u64> {
     static BYTES: OnceLock<Option<u64>> = OnceLock::new();
     *BYTES.get_or_init(|| {
@@ -242,9 +249,25 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+fn effective_staging_bytes(
+    requested: Option<u32>,
+    override_bytes: Option<u64>,
+    low_ram_host: bool,
+) -> u64 {
+    if let Some(bytes) = override_bytes {
+        return bytes;
+    }
+    let base = requested.map_or(STAGING, u64::from);
+    if low_ram_host {
+        base.min(LOW_RAM_STAGING)
+    } else {
+        base
+    }
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let effective = effective_staging_bytes(Some(size), staging_override(), low_ram_host());
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -463,6 +486,7 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+const LOW_RAM_STAGING: u64 = 8 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
@@ -592,7 +616,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: effective_staging_bytes(None, staging_override(), low_ram_host()),
                     starved: false,
                     blocked: None,
                     clock: [0; 3],
@@ -622,6 +646,13 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
+        if low_ram_host() && staging_override().is_none() {
+            tracing::info!(
+                staging_mb = LOW_RAM_STAGING >> 20,
+                default_mb = STAGING >> 20,
+                "LARP_LOW_RAM_HOST: shrunk DirectStorage staging buffer cap"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -2170,5 +2201,34 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[test]
+    fn low_ram_staging_caps_at_8_mib_and_allows_larger_single_requests() {
+        assert_eq!(effective_staging_bytes(None, None, false), 32 << 20);
+        assert_eq!(effective_staging_bytes(Some(32 << 20), None, false), 32 << 20);
+        assert_eq!(effective_staging_bytes(None, None, true), 8 << 20);
+        assert_eq!(effective_staging_bytes(Some(32 << 20), None, true), 8 << 20);
+        assert_eq!(effective_staging_bytes(Some(4 << 20), None, true), 4 << 20);
+        assert_eq!(effective_staging_bytes(Some(32 << 20), Some(16 << 20), true), 16 << 20);
+
+        let mut lanes = test_lanes(effective_staging_bytes(Some(32 << 20), None, true));
+        lanes.lanes.insert(1, Lane::new(1, 8));
+        lanes.lanes.insert(2, Lane::new(0, 8));
+
+        // Drain 6 MiB first, then confirm a 20 MiB request waits and runs once staged == 0.
+        push_read(&mut lanes, 2, 6 << 20);
+        let hold = lanes.start().expect("6 MiB request fits 8 MiB staging");
+        push_read(&mut lanes, 1, 20 << 20);
+        assert!(lanes.start().is_none());
+        lanes.finish(&hold, Ok(()));
+        assert_eq!(lanes.staged, 0);
+
+        let oversized = lanes
+            .start()
+            .expect("single > 8 MiB request still runs when staged == 0");
+        assert_eq!(oversized.staging, 20 << 20);
+        lanes.finish(&oversized, Ok(()));
+        assert_eq!(lanes.staged, 0);
     }
 }

@@ -966,6 +966,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         ]);
         list.list.CopyResource(&copies.depth, depth);
         list.list.CopyResource(&copies.vectors, vectors);
+        list.note_slow_copy_resource();
+        list.note_slow_copy_resource();
         list.list.ResourceBarrier(&[
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),

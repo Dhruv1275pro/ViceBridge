@@ -104,6 +104,7 @@ use crate::host::HostList;
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
+const SYNC_RENDER_TARGET: u32 = 0x40;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
@@ -999,6 +1000,7 @@ impl Wait {
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
+    list.note_slow_barriers(0, 0, 1);
     #[cfg(feature = "diagnostics")]
     {
         let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
@@ -1399,11 +1401,52 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if !read.kept.is_empty() {
                 list.noted_barrier();
             }
+            if crate::host::slow_gpu_profile_on() {
+                let mut rt = 0u32;
+                let mut depth = read.twins.len() as u32;
+                let mut compute = 0u32;
+                for g in &read.kept {
+                    let sync = g.sync[0] | g.sync[1];
+                    if sync & SYNC_RENDER_TARGET != 0 {
+                        rt += 1;
+                    }
+                    if sync & SYNC_DEPTH_STENCIL != 0 {
+                        depth += 1;
+                    }
+                    if sync & (SYNC_COMPUTE_SHADING | SYNC_ALL | SYNC_ALL_SHADING) != 0 {
+                        compute += 1;
+                    }
+                }
+                for t in &read.textures {
+                    let sync = t.sync[0] | t.sync[1];
+                    if t.layout[0] == LAYOUT_RENDER_TARGET
+                        || t.layout[1] == LAYOUT_RENDER_TARGET
+                        || sync & SYNC_RENDER_TARGET != 0
+                    {
+                        rt += 1;
+                    }
+                    if matches!(t.layout[0], LAYOUT_DEPTH_STENCIL_WRITE | LAYOUT_DEPTH_STENCIL_READ)
+                        || matches!(t.layout[1], LAYOUT_DEPTH_STENCIL_WRITE | LAYOUT_DEPTH_STENCIL_READ)
+                        || sync & SYNC_DEPTH_STENCIL != 0
+                    {
+                        depth += 1;
+                    }
+                    if t.layout[0] == LAYOUT_UNORDERED_ACCESS
+                        || t.layout[1] == LAYOUT_UNORDERED_ACCESS
+                        || sync & (SYNC_COMPUTE_SHADING | SYNC_ALL | SYNC_ALL_SHADING) != 0
+                    {
+                        compute += 1;
+                    }
+                }
+                list.note_slow_barriers(rt, depth, compute);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             record_on(list, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
+        } else if !read.twins.is_empty() {
+            list.note_slow_barriers(0, read.twins.len() as u32, 0);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
@@ -1440,6 +1483,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
+    list.note_slow_barriers(0, 0, 1);
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record_on(list, &[FULL], &[]);

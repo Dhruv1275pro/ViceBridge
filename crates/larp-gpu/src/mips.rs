@@ -1699,11 +1699,11 @@ impl Store {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
+            self.limit = kept_limit_for(None, kept_cap(), crate::host::low_ram_host());
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        self.limit = kept_limit_for(Some(f.target()), kept_cap(), crate::host::low_ram_host());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -1741,13 +1741,35 @@ impl Store {
     }
 }
 
+const KEPT_FLOOR: u64 = 128 << 20;
+const LOW_RAM_KEPT_FLOOR: u64 = 32 << 20;
+
+/// Logs once at host startup when `LARP_LOW_RAM_HOST=1` shrinks the kept-mip floor.
+pub(crate) fn log_low_ram_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if crate::host::low_ram_host() && kept_cap().is_none() {
+        ONCE.call_once(|| {
+            tracing::info!(
+                kept_floor_mb = LOW_RAM_KEPT_FLOOR >> 20,
+                default_mb = KEPT_FLOOR >> 20,
+                "LARP_LOW_RAM_HOST: shrunk kept-mip texture cache floor"
+            );
+        });
+    }
+}
+
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
-fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
+fn kept_limit_for(target: Option<u64>, cap: Option<u64>, low_ram_host: bool) -> u64 {
+    let floor = if low_ram_host {
+        LOW_RAM_KEPT_FLOOR
+    } else {
+        KEPT_FLOOR
+    };
     match (cap, target) {
         (Some(cap), _) => cap,
-        (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
+        (None, Some(target)) => (target / 24).clamp(floor, 512 << 20),
         (None, None) => 0,
     }
 }
@@ -1771,23 +1793,26 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_limit_for, parse_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(Some(0), None), 128 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
-        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
-        assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
+        assert_eq!(kept_limit_for(Some(0), None, false), 128 << 20);
+        assert_eq!(kept_limit_for(Some(256 << 20), None, true), 32 << 20);
+        assert_eq!(kept_limit_for(Some(7680 << 20), None, false), 320 << 20);
+        assert_eq!(kept_limit_for(Some(7680 << 20), None, true), 320 << 20);
+        assert_eq!(kept_limit_for(Some(u64::MAX), None, false), 512 << 20);
+        assert_eq!(kept_limit_for(Some(7680 << 20), Some(0), false), 0);
+        assert_eq!(kept_limit_for(Some(7680 << 20), Some(1024 << 20), true), 1024 << 20);
     }
 
     #[test]
     fn with_no_card_budget_only_an_explicit_limit_keeps_anything() {
-        assert_eq!(kept_limit(None, None), 0);
+        assert_eq!(kept_limit_for(None, None, false), 0);
+        assert_eq!(kept_limit_for(None, None, true), 0);
         // LARP_KEPT_MIPS_MB still takes precedence (#2470 item 7).
-        assert_eq!(kept_limit(None, Some(256 << 20)), 256 << 20);
-        assert_eq!(kept_limit(None, Some(0)), 0);
+        assert_eq!(kept_limit_for(None, Some(256 << 20), false), 256 << 20);
+        assert_eq!(kept_limit_for(None, Some(0), true), 0);
     }
 
     #[test]

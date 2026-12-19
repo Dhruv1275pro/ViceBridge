@@ -380,7 +380,12 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    if crate::host::slow_gpu_profile_on() {
+        slow_gpu_breakdown();
+    }
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
@@ -392,6 +397,130 @@ pub(crate) fn second() {
     }
     WRITTEN.store(now, Ordering::Relaxed);
     line(groups, passed);
+}
+
+/// Behind `LARP_PROFILE_SLOW_GPU=1`: logs a compact `hostmem` MB breakdown
+/// every ~30 s (or when card usage first crosses the budget) at `INFO` level.
+/// No-op when `LARP_PROFILE_SLOW_GPU` is off.
+pub(crate) fn slow_gpu_breakdown() {
+    if !crate::host::slow_gpu_profile_on() {
+        return;
+    }
+    static SLOW_START: OnceLock<Instant> = OnceLock::new();
+    static SLOW_WRITTEN: AtomicU64 = AtomicU64::new(0);
+    static SLOW_OVER: AtomicBool = AtomicBool::new(false);
+    let start = *SLOW_START.get_or_init(Instant::now);
+    let now_ms = start.elapsed().as_millis() as u64;
+    let interval_ms = EVERY.as_millis() as u64;
+    let last = SLOW_WRITTEN.load(Ordering::Relaxed);
+    if now_ms < last.saturating_add(interval_ms) {
+        return;
+    }
+    if SLOW_WRITTEN
+        .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
+    let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
+    let was_over = SLOW_OVER.swap(over, Ordering::Relaxed);
+    let passed = over && !was_over;
+    let account = now();
+    let kept = crate::mips::kept_bytes();
+    let commit = crate::host::private_bytes();
+    let avail_ram = crate::host::available_physical_ram();
+    let summary = format_slow_gpu_breakdown(&account, kept, groups, commit, avail_ram, passed);
+    tracing::info!("{summary}");
+}
+
+fn format_slow_gpu_breakdown(
+    a: &Account,
+    kept_mips_bytes: u64,
+    groups: Option<[[u64; 4]; 2]>,
+    commit_bytes: u64,
+    avail_ram_bytes: Option<u64>,
+    passed: bool,
+) -> String {
+    let mb = |b: u64| b >> 20;
+    let pool = |p: Pool, place: Place| a.pools[p as usize][place as usize];
+    let alias_card = pool(Pool::AliasPool, Place::Card);
+    let placed_taken = pool(Pool::Streamed, Place::Card);
+    let placed_free = a.streamed_free;
+    let placed_total = placed_taken + placed_free;
+    let committed_tex = pool(Pool::Textures, Place::Card);
+    let copies_card = pool(Pool::Copies, Place::Card);
+    let copies_pc = pool(Pool::Copies, Place::Pc);
+    let fed_heap = pool(Pool::FedHeap, Place::Card);
+    let shadow_total = copies_card + copies_pc + fed_heap;
+    let geo_card = pool(Pool::Geometry, Place::Card);
+    let rt_card = pool(Pool::RayTracing, Place::Card);
+    let rt_pc = pool(Pool::RayTracing, Place::Pc);
+    let sparse_geo_total = geo_card + rt_card + rt_pc;
+    let bind_card = pool(Pool::Bind, Place::Card);
+    let bind_pc = pool(Pool::Bind, Place::Pc);
+    let upload_card = pool(Pool::Upload, Place::Card);
+    let upload_pc = pool(Pool::Upload, Place::Pc);
+    let readback_pc = pool(Pool::ReadBack, Place::Pc);
+    let heaps_free_card = a.free[Place::Card as usize].saturating_sub(placed_free);
+    let heaps_free_pc = a.free[Place::Pc as usize];
+    let scratch_upload_total =
+        bind_card + bind_pc + upload_card + upload_pc + readback_pc + heaps_free_card + heaps_free_pc;
+    let other_card = pool(Pool::FrameGen, Place::Card)
+        + pool(Pool::Sharpen, Place::Card)
+        + pool(Pool::Diagnostics, Place::Card);
+    let other_pc = pool(Pool::FrameGen, Place::Pc)
+        + pool(Pool::Sharpen, Place::Pc)
+        + pool(Pool::Diagnostics, Place::Pc);
+
+    let card_total = a.total(Place::Card);
+    let pc_total = a.total(Place::Pc);
+    let dxgi = match groups {
+        Some([own, shared]) => format!(
+            "dxgi_card={} dxgi_budget={} dxgi_shared={} unacct_card={}",
+            mb(own[1]),
+            mb(own[0]),
+            mb(shared[1]),
+            (own[1] as i64 - card_total as i64) / (1 << 20),
+        ),
+        None => "dxgi=none".to_owned(),
+    };
+    let avail = avail_ram_bytes.map_or_else(|| "?".to_owned(), |b| mb(b).to_string());
+    format!(
+        "hostmem (LARP_PROFILE_SLOW_GPU{}, MB): card={} pc={} commit={} avail_ram={} {dxgi} | \
+         alias_pool={} placed_tex={} (used={} free={} kept={}) committed_tex={} \
+         shadows={} (card={} pc={} fed={}) sparse_geo={} (geo={} rt={}/{}) \
+         scratch_upload={} (bind={}/{} upload={}/{} rb={} free={}/{}) other={}/{}",
+        if passed { ", over_budget" } else { "" },
+        mb(card_total),
+        mb(pc_total),
+        mb(commit_bytes),
+        avail,
+        mb(alias_card),
+        mb(placed_total),
+        mb(placed_taken),
+        mb(placed_free),
+        mb(kept_mips_bytes),
+        mb(committed_tex),
+        mb(shadow_total),
+        mb(copies_card),
+        mb(copies_pc),
+        mb(fed_heap),
+        mb(sparse_geo_total),
+        mb(geo_card),
+        mb(rt_card),
+        mb(rt_pc),
+        mb(scratch_upload_total),
+        mb(bind_card),
+        mb(bind_pc),
+        mb(upload_card),
+        mb(upload_pc),
+        mb(readback_pc),
+        mb(heaps_free_card),
+        mb(heaps_free_pc),
+        mb(other_card),
+        mb(other_pc),
+    )
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
@@ -467,4 +596,53 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_gpu_breakdown_formats_all_categories_in_mb() {
+        const MIB: u64 = 1 << 20;
+        let mut pools = [[0u64; 2]; N];
+        pools[Pool::AliasPool as usize][Place::Card as usize] = 380 * MIB;
+        pools[Pool::Streamed as usize][Place::Card as usize] = 240 * MIB;
+        pools[Pool::Textures as usize][Place::Card as usize] = 190 * MIB;
+        pools[Pool::Copies as usize][Place::Card as usize] = 40 * MIB;
+        pools[Pool::Copies as usize][Place::Pc as usize] = 950 * MIB;
+        pools[Pool::FedHeap as usize][Place::Card as usize] = 174 * MIB;
+        pools[Pool::Geometry as usize][Place::Card as usize] = 64 * MIB;
+        pools[Pool::RayTracing as usize][Place::Card as usize] = 16 * MIB;
+        pools[Pool::Bind as usize][Place::Card as usize] = 32 * MIB;
+        pools[Pool::Bind as usize][Place::Pc as usize] = 12 * MIB;
+        pools[Pool::Upload as usize][Place::Pc as usize] = 48 * MIB;
+        pools[Pool::ReadBack as usize][Place::Pc as usize] = 8 * MIB;
+        let streamed_free = 32 * MIB;
+        let account = Account { pools, free: [48 * MIB, 128 * MIB], streamed_free };
+        let groups = Some([[512 * MIB, 1190 * MIB, 0, 0], [4096 * MIB, 1100 * MIB, 0, 0]]);
+        let line = format_slow_gpu_breakdown(
+            &account,
+            96 * MIB,
+            groups,
+            13_312 * MIB,
+            Some(176 * MIB),
+            true,
+        );
+        assert!(line.contains("over_budget"), "{line}");
+        assert!(line.contains("card=1174 pc=1146 commit=13312 avail_ram=176"), "{line}");
+        assert!(
+            line.contains("dxgi_card=1190 dxgi_budget=512 dxgi_shared=1100 unacct_card=16"),
+            "{line}"
+        );
+        assert!(line.contains("alias_pool=380"), "{line}");
+        assert!(line.contains("placed_tex=272 (used=240 free=32 kept=96)"), "{line}");
+        assert!(line.contains("committed_tex=190"), "{line}");
+        assert!(line.contains("shadows=1164 (card=40 pc=950 fed=174)"), "{line}");
+        assert!(line.contains("sparse_geo=80 (geo=64 rt=16/0)"), "{line}");
+        assert!(
+            line.contains("scratch_upload=244 (bind=32/12 upload=0/48 rb=8 free=16/128)"),
+            "{line}"
+        );
+    }
 }

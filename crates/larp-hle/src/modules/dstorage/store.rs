@@ -59,6 +59,7 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
+const LOW_RAM_QUEUE_BYTES: u64 = 64 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
@@ -176,6 +177,14 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
         .saturating_mul(1 << 30)
 }
 
+fn queue_bytes_for(low_ram_host: bool) -> u64 {
+    if low_ram_host {
+        LOW_RAM_QUEUE_BYTES
+    } else {
+        QUEUE_BYTES
+    }
+}
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
@@ -183,6 +192,13 @@ pub(crate) fn open(dir: PathBuf) {
     let store = Store::new(&dir, cap);
     if STORE.set(store).is_err() {
         return;
+    }
+    if super::low_ram_host() {
+        tracing::info!(
+            queue_mb = LOW_RAM_QUEUE_BYTES >> 20,
+            default_mb = QUEUE_BYTES >> 20,
+            "LARP_LOW_RAM_HOST: shrunk DirectStorage decoded store write queue"
+        );
     }
     STATE.store(LOADING, Release);
     let started = std::thread::Builder::new()
@@ -734,7 +750,8 @@ impl Wanted<'_> {
             return None;
         }
         let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
+        let limit = queue_bytes_for(super::low_ram_host());
+        if PENDING.fetch_add(n, Relaxed) + n > limit {
             PENDING.fetch_sub(n, Relaxed);
             DROPPED.fetch_add(1, Relaxed);
             return None;
@@ -901,6 +918,8 @@ mod tests {
         assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
         assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
+        assert_eq!(queue_bytes_for(false), 256 << 20);
+        assert_eq!(queue_bytes_for(true), 64 << 20);
     }
 
     #[test]

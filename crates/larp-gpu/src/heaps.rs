@@ -60,6 +60,10 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+/// Smaller slab and piece cap for PC-side pools under `LARP_LOW_RAM_HOST=1`;
+/// callers requesting more fall back cleanly to committed resources.
+const LOW_RAM_PC_HEAP: u64 = 16 << 20;
+const LOW_RAM_PC_MOST: u64 = 16 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -85,8 +89,40 @@ impl Kind {
     }
 }
 
+fn pool_shape(kind: Kind, low_ram_host: bool) -> (u64, u64) {
+    if low_ram_host && kind != Kind::Card {
+        (LOW_RAM_PC_HEAP, LOW_RAM_PC_MOST)
+    } else {
+        (HEAP, MOST)
+    }
+}
+
+fn keep_empty_spare(low_ram_host: bool) -> bool {
+    !low_ram_host
+}
+
+fn should_release_heap(empty: bool, has_other_empty: bool, keep_spare: bool) -> bool {
+    empty && (!keep_spare || has_other_empty)
+}
+
+/// Logs once at host startup when `LARP_LOW_RAM_HOST=1` shrinks PC-side slabs.
+pub(crate) fn log_low_ram_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if crate::host::low_ram_host() {
+        ONCE.call_once(|| {
+            tracing::info!(
+                pc_slab_mb = LOW_RAM_PC_HEAP >> 20,
+                default_mb = HEAP >> 20,
+                keep_empty_spare = false,
+                "LARP_LOW_RAM_HOST: shrunk Upload/ReadBack/Shared slab size and disabled empty spares"
+            );
+        });
+    }
+}
+
 struct Heap {
     heap: ID3D12Heap,
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -95,7 +131,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -166,8 +202,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let (heap_size, _) = pool_shape(kind, crate::host::low_ram_host());
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -194,8 +231,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", heap_size);
+    crate::hostmem::heap_of_pieces(kind.place(), heap_size);
     crate::residency::set_heap(
         device,
         &heap,
@@ -203,10 +240,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if heap_size > len {
+        free.insert(len, heap_size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -232,6 +269,7 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+    let keep_spare = keep_empty_spare(crate::host::low_ram_host());
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
@@ -249,8 +287,16 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let empty = h.empty();
+        let other_empty = if keep_spare && empty {
+            pool.heaps
+                .iter()
+                .enumerate()
+                .any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty))
+        } else {
+            false
+        };
+        if should_release_heap(empty, other_empty, keep_spare) {
             pool.heaps[heap].take()
         } else {
             None
@@ -259,7 +305,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -341,7 +387,8 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    let (_, most) = pool_shape(kind, crate::host::low_ram_host());
+    if len > most {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -444,7 +491,8 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    let (_, most) = pool_shape(kind, crate::host::low_ram_host());
+    if len == 0 || !len.is_multiple_of(STEP) || len > most {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -463,4 +511,30 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_ram_shrinks_pc_slabs_and_disables_empty_spares() {
+        assert_eq!(pool_shape(Kind::Card, false), (128 << 20, 32 << 20));
+        assert_eq!(pool_shape(Kind::Upload, false), (128 << 20, 32 << 20));
+        assert_eq!(pool_shape(Kind::ReadBack, false), (128 << 20, 32 << 20));
+        assert_eq!(pool_shape(Kind::Shared, false), (128 << 20, 32 << 20));
+
+        assert_eq!(pool_shape(Kind::Card, true), (128 << 20, 32 << 20));
+        assert_eq!(pool_shape(Kind::Upload, true), (16 << 20, 16 << 20));
+        assert_eq!(pool_shape(Kind::ReadBack, true), (16 << 20, 16 << 20));
+        assert_eq!(pool_shape(Kind::Shared, true), (16 << 20, 16 << 20));
+
+        assert!(keep_empty_spare(false));
+        assert!(!keep_empty_spare(true));
+
+        assert!(!should_release_heap(true, false, true));
+        assert!(should_release_heap(true, true, true));
+        assert!(should_release_heap(true, false, false));
+        assert!(!should_release_heap(false, true, false));
+    }
 }

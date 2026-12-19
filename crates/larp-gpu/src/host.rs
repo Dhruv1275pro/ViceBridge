@@ -1626,6 +1626,19 @@ static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const LOW_RAM_REAPER_BYTE_BUDGET: usize = 16 * 1024 * 1024;
+
+fn reaper_byte_budget_for(low_ram_host: bool) -> usize {
+    if low_ram_host {
+        LOW_RAM_REAPER_BYTE_BUDGET
+    } else {
+        REAPER_BYTE_BUDGET
+    }
+}
+
+fn reaper_byte_budget() -> usize {
+    reaper_byte_budget_for(low_ram_host())
+}
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     #[cfg(test)]
@@ -1737,12 +1750,13 @@ fn bury(finished: u64) {
     let batch_bytes = release_done
         .iter()
         .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
+    let budget = reaper_byte_budget();
     if crate::perf_flags::opt_release_held()
-        && batch_bytes <= REAPER_BYTE_BUDGET
+        && batch_bytes <= budget
         && let Some(tx) = reaper_tx()
     {
         let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
-        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
+        if prev.saturating_add(batch_bytes) <= budget {
             if let Err(
                 std::sync::mpsc::TrySendError::Full((bytes, batch))
                 | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
@@ -1763,12 +1777,13 @@ fn bury(finished: u64) {
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
+    let budget = reaper_byte_budget();
     if crate::perf_flags::opt_release_held()
-        && bytes <= REAPER_BYTE_BUDGET
+        && bytes <= budget
         && let Some(tx) = reaper_tx()
     {
         let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
+        if prev.saturating_add(bytes) <= budget {
             let entry: ReleaseEntry = (0, bytes, Box::new(object));
             if let Err(
                 std::sync::mpsc::TrySendError::Full((b, batch))
@@ -3305,6 +3320,7 @@ fn create() -> windows::core::Result<Host> {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         say_card(adapter.as_ref());
+        log_low_ram_caps_once();
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -4255,12 +4271,29 @@ pub(crate) fn slow_gpu_profile_on() -> bool {
 
 const SLOW_GPU_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(200);
 const SLOW_GPU_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+const SLOW_GPU_OVERSIZED_GROUPS: u64 = 65_535;
 
 #[derive(Default)]
 struct SlowListStats {
     draws: u32,
     dispatches: u32,
+    copy_resources: u32,
+    rt_barriers: u32,
+    depth_barriers: u32,
+    compute_barriers: u32,
+    oversized_dispatches: u32,
+    max_dispatch_groups: u64,
     pipelines: FastMap<usize, (String, u32)>,
+}
+
+fn is_oversized_dispatch(x: u32, y: u32, z: u32, indirect_split: bool) -> (bool, u64) {
+    let groups = u64::from(x).saturating_mul(u64::from(y)).saturating_mul(u64::from(z));
+    let oversized = indirect_split
+        || u64::from(x) > SLOW_GPU_OVERSIZED_GROUPS
+        || u64::from(y) > SLOW_GPU_OVERSIZED_GROUPS
+        || u64::from(z) > SLOW_GPU_OVERSIZED_GROUPS
+        || groups >= (1 << 20);
+    (oversized, groups)
 }
 
 fn top_slow_pipelines(
@@ -4307,11 +4340,23 @@ fn report_slow_gpu_submission(elapsed: std::time::Duration, queue: usize, runs: 
     };
     let mut draws: u64 = 0;
     let mut dispatches: u64 = 0;
+    let mut copy_resources: u64 = 0;
+    let mut rt_barriers: u64 = 0;
+    let mut depth_barriers: u64 = 0;
+    let mut compute_barriers: u64 = 0;
+    let mut oversized_dispatches: u64 = 0;
+    let mut max_dispatch_groups: u64 = 0;
     let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     for run in runs {
         let slow = run.slow_stats.lock().unwrap_or_else(|e| e.into_inner());
         draws += u64::from(slow.draws);
         dispatches += u64::from(slow.dispatches);
+        copy_resources += u64::from(slow.copy_resources);
+        rt_barriers += u64::from(slow.rt_barriers);
+        depth_barriers += u64::from(slow.depth_barriers);
+        compute_barriers += u64::from(slow.compute_barriers);
+        oversized_dispatches += u64::from(slow.oversized_dispatches);
+        max_dispatch_groups = max_dispatch_groups.max(slow.max_dispatch_groups);
         for (label, count) in slow.pipelines.values() {
             *counts.entry(label.clone()).or_insert(0) += *count;
         }
@@ -4330,12 +4375,22 @@ fn report_slow_gpu_submission(elapsed: std::time::Duration, queue: usize, runs: 
             .join(", ")
     };
     let queue_kind = if queue == crate::queues::COMPUTE { "compute" } else { "graphics" };
+    let commit_mb = private_bytes() >> 20;
+    let avail_ram_mb = available_physical_ram().map_or_else(|| "?".to_owned(), |b| (b >> 20).to_string());
     tracing::info!(
         ms = format_args!("{:.1}", elapsed.as_secs_f64() * 1e3),
         queue = queue_kind,
         lists = runs.len(),
         draws,
         dispatches,
+        copy_resources,
+        rt_barriers,
+        depth_barriers,
+        compute_barriers,
+        oversized_dispatches,
+        max_dispatch_groups,
+        commit_mb,
+        avail_ram_mb = %avail_ram_mb,
         skipped_slow = skipped,
         top_pipelines = %top_text,
         "gpu (LARP_PROFILE_SLOW_GPU): slow submission"
@@ -4484,6 +4539,35 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+const LOW_RAM_SPARE_MOST: u64 = 16 << 20;
+
+fn spare_most_for(low_ram_host: bool) -> u64 {
+    if low_ram_host {
+        LOW_RAM_SPARE_MOST
+    } else {
+        SPARE_MOST
+    }
+}
+
+fn log_low_ram_caps_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if low_ram_host() {
+        ONCE.call_once(|| {
+            tracing::info!(
+                spare_most_mb = LOW_RAM_SPARE_MOST >> 20,
+                default_mb = SPARE_MOST >> 20,
+                "LARP_LOW_RAM_HOST: shrunk command-list spare scratch pool"
+            );
+            tracing::info!(
+                reaper_budget_mb = LOW_RAM_REAPER_BYTE_BUDGET >> 20,
+                default_mb = REAPER_BYTE_BUDGET >> 20,
+                "LARP_LOW_RAM_HOST: shrunk background reaper release budget"
+            );
+        });
+    }
+    crate::heaps::log_low_ram_once();
+    crate::mips::log_low_ram_once();
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -4590,11 +4674,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
+    let most = spare_most_for(low_ram_host());
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, most) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -11643,6 +11728,9 @@ impl Host {
             lists.push(Some(check));
         }
         self.sends_signal(&mut submitted, late);
+        if slow_gpu_profile_on() {
+            crate::hostmem::slow_gpu_breakdown();
+        }
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -12450,6 +12538,12 @@ impl HostList {
             let mut slow = self.slow_stats.lock().unwrap_or_else(|e| e.into_inner());
             slow.draws = 0;
             slow.dispatches = 0;
+            slow.copy_resources = 0;
+            slow.rt_barriers = 0;
+            slow.depth_barriers = 0;
+            slow.compute_barriers = 0;
+            slow.oversized_dispatches = 0;
+            slow.max_dispatch_groups = 0;
             slow.pipelines.clear();
         }
         self.pix_depth.store(0, Ordering::Relaxed);
@@ -12679,6 +12773,9 @@ impl HostList {
             return false;
         }
         self.holds_twin(twin);
+        if slow_gpu_profile_on() && twin.through.is_none() && sub == crate::barriers::WHOLE {
+            self.note_slow_copy_resource();
+        }
         if !colour {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
@@ -12735,6 +12832,7 @@ impl HostList {
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
+        self.note_slow_barriers(0, 2, 0);
         self.pass_state.store(true, Ordering::Relaxed);
     }
 
@@ -13039,6 +13137,39 @@ impl HostList {
         if slow_gpu_profile_on() {
             self.note_slow_gpu_raw(p.pso.as_raw() as usize, p.slow_gpu_label(), draw);
         }
+    }
+
+    /// Notes a `CopyResource` recorded on this list for `LARP_PROFILE_SLOW_GPU=1`.
+    pub(crate) fn note_slow_copy_resource(&self) {
+        if !slow_gpu_profile_on() {
+            return;
+        }
+        self.slow_stats.lock().unwrap_or_else(|e| e.into_inner()).copy_resources += 1;
+    }
+
+    /// Notes render-target, depth, or compute barriers recorded on this list for
+    /// `LARP_PROFILE_SLOW_GPU=1`.
+    pub(crate) fn note_slow_barriers(&self, rt: u32, depth: u32, compute: u32) {
+        if !slow_gpu_profile_on() || (rt == 0 && depth == 0 && compute == 0) {
+            return;
+        }
+        let mut slow = self.slow_stats.lock().unwrap_or_else(|e| e.into_inner());
+        slow.rt_barriers = slow.rt_barriers.saturating_add(rt);
+        slow.depth_barriers = slow.depth_barriers.saturating_add(depth);
+        slow.compute_barriers = slow.compute_barriers.saturating_add(compute);
+    }
+
+    /// Notes dispatch group dimensions on this list for `LARP_PROFILE_SLOW_GPU=1`.
+    pub(crate) fn note_slow_dispatch(&self, x: u32, y: u32, z: u32, indirect_split: bool) {
+        if !slow_gpu_profile_on() {
+            return;
+        }
+        let (oversized, groups) = is_oversized_dispatch(x, y, z, indirect_split);
+        let mut slow = self.slow_stats.lock().unwrap_or_else(|e| e.into_inner());
+        if oversized {
+            slow.oversized_dispatches += 1;
+        }
+        slow.max_dispatch_groups = slow.max_dispatch_groups.max(groups);
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -20289,5 +20420,17 @@ mod fault_address_tests {
             should_log_slow_gpu(&mut state, t0 + std::time::Duration::from_secs(3), interval),
             Some(2)
         );
+        assert_eq!(is_oversized_dispatch(1920 / 8, 1080 / 8, 1, false), (false, 240 * 135));
+        assert_eq!(is_oversized_dispatch(65_536, 1, 1, false), (true, 65_536));
+        assert_eq!(is_oversized_dispatch(1024, 1024, 1, false), (true, 1 << 20));
+        assert_eq!(is_oversized_dispatch(1, 1, 1, true), (true, 1));
+    }
+
+    #[test]
+    fn low_ram_shrinks_spare_and_reaper_caps() {
+        assert_eq!(spare_most_for(false), 128 << 20);
+        assert_eq!(spare_most_for(true), 16 << 20);
+        assert_eq!(reaper_byte_budget_for(false), 64 << 20);
+        assert_eq!(reaper_byte_budget_for(true), 16 << 20);
     }
 }
