@@ -449,10 +449,33 @@ fn format_slow_gpu_breakdown(
     let placed_free = a.streamed_free;
     let placed_total = placed_taken + placed_free;
     let committed_tex = pool(Pool::Textures, Place::Card);
+    let texture_sources = crate::resource::texture_source_bytes();
     let copies_card = pool(Pool::Copies, Place::Card);
     let copies_pc = pool(Pool::Copies, Place::Pc);
     let fed_heap = pool(Pool::FedHeap, Place::Card);
     let shadow_total = copies_card + copies_pc + fed_heap;
+    let uploaded = crate::shadow::uploaded_copies();
+    let slabs = crate::ownedslab::bytes();
+    let pool_fallbacks = crate::poolheap::texture_fallback_counts();
+    let shadows_detail = if crate::host::low_ram_host() {
+        format!(
+            " committed_tex_src=poolheap_fallback:{} twin:{} direct:{} poolheap_fallback_events=late:{} unlike:{} refused:{} busy:{} no_heap:{} shadows_card_detail=ownedslab_live:{} ownedslab_free:{} owned_direct:{} uploaded:{}",
+            mb(texture_sources[0]),
+            mb(texture_sources[1]),
+            mb(texture_sources[2]),
+            pool_fallbacks[0],
+            pool_fallbacks[1],
+            pool_fallbacks[2],
+            pool_fallbacks[3],
+            pool_fallbacks[4],
+            mb(slabs[0]),
+            mb(slabs[1].saturating_sub(slabs[0])),
+            mb(crate::shadow::owned_direct_bytes()),
+            mb(uploaded[1]),
+        )
+    } else {
+        String::new()
+    };
     let geo_card = pool(Pool::Geometry, Place::Card);
     let rt_card = pool(Pool::RayTracing, Place::Card);
     let rt_pc = pool(Pool::RayTracing, Place::Pc);
@@ -490,7 +513,7 @@ fn format_slow_gpu_breakdown(
         "hostmem (LARP_PROFILE_SLOW_GPU{}, MB): card={} pc={} commit={} avail_ram={} {dxgi} | \
          alias_pool={} placed_tex={} (used={} free={} kept={}) committed_tex={} \
          shadows={} (card={} pc={} fed={}) sparse_geo={} (geo={} rt={}/{}) \
-         scratch_upload={} (bind={}/{} upload={}/{} rb={} free={}/{}) other={}/{}",
+         scratch_upload={} (bind={}/{} upload={}/{} rb={} free={}/{}) other={}/{}{shadows_detail}",
         if passed { ", over_budget" } else { "" },
         mb(card_total),
         mb(pc_total),

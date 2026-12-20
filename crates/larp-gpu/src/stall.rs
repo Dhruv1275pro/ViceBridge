@@ -117,6 +117,11 @@ fn coarse() -> u64 {
     }
 }
 static TAKEN: AtomicU32 = AtomicU32::new(0);
+static RELAY_CARD_WAITING: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn relay_card_waiting() -> bool {
+    RELAY_CARD_WAITING.load(Relaxed) != 0
+}
 
 thread_local! {
     /// This thread's slot (`u32::MAX`: none yet; `SLOTS`: none left).
@@ -153,6 +158,7 @@ pub(crate) struct Noted {
     /// The profiler's zone of it (`larp_tracy`).
     #[allow(dead_code)]
     zone: larp_tracy::Zone,
+    relay_card_wait: bool,
 }
 
 /// The profiler's zone of `what`.
@@ -179,6 +185,9 @@ fn zone(what: Doing) -> larp_tracy::Zone {
 
 impl Drop for Noted {
     fn drop(&mut self) {
+        if self.relay_card_wait {
+            RELAY_CARD_WAITING.fetch_sub(1, Relaxed);
+        }
         if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
             s.what.store(what, Relaxed);
             s.arg.store(arg, Relaxed);
@@ -192,8 +201,13 @@ impl Drop for Noted {
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let zone = zone(what);
+    let card_wait = what == Doing::CardWait;
+    let relay_card_wait = card_wait && arg == 1;
+    if relay_card_wait {
+        RELAY_CARD_WAITING.fetch_add(1, Relaxed);
+    }
     let Some(s) = slot() else {
-        return Noted { before: None, zone };
+        return Noted { before: None, zone, relay_card_wait };
     };
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
@@ -201,7 +215,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
-    Noted { before: Some(before), zone }
+    Noted { before: Some(before), zone, relay_card_wait }
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since

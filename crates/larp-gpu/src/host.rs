@@ -14669,7 +14669,8 @@ fn wait_long(event: HANDLE, what: &str) {
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
 fn wait_card(event: HANDLE, what: &'static str) {
-    let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+    let relay_wait = matches!(what, "the relay" | "the relay's fetch");
+    let _noted = crate::stall::doing(crate::stall::Doing::CardWait, u64::from(relay_wait));
     #[cfg(feature = "diagnostics")]
     {
         let started = std::time::Instant::now();

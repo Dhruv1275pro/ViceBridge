@@ -138,6 +138,8 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// An owned copy committed directly rather than placed in either slab.
+    owned_direct: bool,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1448,6 +1450,12 @@ pub(crate) fn owned_copies() -> [u64; 3] {
     std::array::from_fn(|i| OWNED_LIVE[i].load(Ordering::Relaxed))
 }
 
+static OWNED_DIRECT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn owned_direct_bytes() -> u64 {
+    OWNED_DIRECT_BYTES.load(Ordering::Relaxed)
+}
+
 /// For the alias pool's line (`crate::regions::log_pool`): the copies of
 /// memory the GPU owns that start in `[from, to)` and are not taken
 /// buffers' ([`Shadow::owned`]), each once: its title memory (start,
@@ -1520,6 +1528,9 @@ impl Drop for Shadow {
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
                 TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            }
+            if self.owned_direct {
+                OWNED_DIRECT_BYTES.fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -2021,6 +2032,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            owned_direct: false,
         }
     }
 
@@ -2083,6 +2095,10 @@ impl Shadow {
             Some(buffer) => buffer,
             None => host()?.owned_title_buffer(size, None)?,
         };
+        let owned_direct = slab.is_none() && !crate::poolheap::is_placed(&buffer);
+        if owned_direct {
+            OWNED_DIRECT_BYTES.fetch_add(size, Ordering::Relaxed);
+        }
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2091,6 +2107,7 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.owned_direct = owned_direct;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);

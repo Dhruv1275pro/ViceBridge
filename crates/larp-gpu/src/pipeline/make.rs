@@ -1246,6 +1246,7 @@ fn feeder() {
                 if at != 0
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
+                        || (crate::host::low_ram_host() && crate::stall::relay_card_waiting())
                         || AT_PHASES.load(Ordering::Relaxed)
                         || feeds_always())
                 {
@@ -1259,6 +1260,8 @@ fn feeder() {
                         fed = true;
                         if feeds_always() {
                             tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
+                        } else if crate::host::low_ram_host() && crate::stall::relay_card_waiting() {
+                            tracing::info!("title's watchdog: fed during a low-RAM card wait");
                         } else {
                             tracing::info!("title's watchdog: fed while pipelines are being made");
                         }

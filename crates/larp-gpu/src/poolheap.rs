@@ -184,6 +184,12 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+/// Texture pool fallbacks: late member, unlike description, placement refused,
+/// pages busy, and heap refused.
+pub(crate) fn texture_fallback_counts() -> [u64; 5] {
+    [LATE, UNLIKE, REFUSED, BUSY, NO_HEAP].map(|i| COUNT[i].load(Relaxed))
+}
+
 // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
 const HOLD_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
 

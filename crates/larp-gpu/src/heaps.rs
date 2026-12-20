@@ -64,6 +64,9 @@ const MOST: u64 = 32 << 20;
 /// callers requesting more fall back cleanly to committed resources.
 const LOW_RAM_PC_HEAP: u64 = 16 << 20;
 const LOW_RAM_PC_MOST: u64 = 16 << 20;
+/// Smaller card slabs under `LARP_LOW_RAM_HOST=1`; larger buffers are committed.
+const LOW_RAM_CARD_HEAP: u64 = 32 << 20;
+const LOW_RAM_CARD_MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -90,7 +93,9 @@ impl Kind {
 }
 
 fn pool_shape(kind: Kind, low_ram_host: bool) -> (u64, u64) {
-    if low_ram_host && kind != Kind::Card {
+    if low_ram_host && kind == Kind::Card {
+        (LOW_RAM_CARD_HEAP, LOW_RAM_CARD_MOST)
+    } else if low_ram_host {
         (LOW_RAM_PC_HEAP, LOW_RAM_PC_MOST)
     } else {
         (HEAP, MOST)
@@ -105,16 +110,17 @@ fn should_release_heap(empty: bool, has_other_empty: bool, keep_spare: bool) -> 
     empty && (!keep_spare || has_other_empty)
 }
 
-/// Logs once at host startup when `LARP_LOW_RAM_HOST=1` shrinks PC-side slabs.
+/// Logs once at host startup when `LARP_LOW_RAM_HOST=1` shrinks slabs.
 pub(crate) fn log_low_ram_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     if crate::host::low_ram_host() {
         ONCE.call_once(|| {
             tracing::info!(
                 pc_slab_mb = LOW_RAM_PC_HEAP >> 20,
+                card_slab_mb = LOW_RAM_CARD_HEAP >> 20,
                 default_mb = HEAP >> 20,
                 keep_empty_spare = false,
-                "LARP_LOW_RAM_HOST: shrunk Upload/ReadBack/Shared slab size and disabled empty spares"
+                "LARP_LOW_RAM_HOST: shrunk Card and PC slab sizes and disabled empty spares"
             );
         });
     }
@@ -524,7 +530,7 @@ mod tests {
         assert_eq!(pool_shape(Kind::ReadBack, false), (128 << 20, 32 << 20));
         assert_eq!(pool_shape(Kind::Shared, false), (128 << 20, 32 << 20));
 
-        assert_eq!(pool_shape(Kind::Card, true), (128 << 20, 32 << 20));
+        assert_eq!(pool_shape(Kind::Card, true), (32 << 20, 32 << 20));
         assert_eq!(pool_shape(Kind::Upload, true), (16 << 20, 16 << 20));
         assert_eq!(pool_shape(Kind::ReadBack, true), (16 << 20, 16 << 20));
         assert_eq!(pool_shape(Kind::Shared, true), (16 << 20, 16 << 20));

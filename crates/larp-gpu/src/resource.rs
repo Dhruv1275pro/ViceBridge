@@ -393,6 +393,11 @@ pub(crate) struct Twin {
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(through) = &self.through {
+            // SAFETY: the twin owns this live buffer.
+            let bytes = unsafe { through.GetDesc() }.Width.next_multiple_of(64 << 10);
+            TEXTURE_SOURCE_BYTES[TEX_TWIN].fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -573,14 +578,23 @@ fn twin_texture(
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
-            std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
+            let mut own = HostTexture::own(texture, UNORDERED_ACCESS);
+            own.note_source(TEX_TWIN);
+            std::sync::Arc::new(own)
         })
     } else {
         None
     };
+    if let Some(through) = &through {
+        // SAFETY: the twin owns this live buffer.
+        let bytes = unsafe { through.GetDesc() }.Width.next_multiple_of(64 << 10);
+        TEXTURE_SOURCE_BYTES[TEX_TWIN].fetch_add(bytes, Relaxed);
+    }
     TWINS[0].fetch_add(1, Relaxed);
+    let mut colour = HostTexture::own(texture, UNORDERED_ACCESS);
+    colour.note_source(TEX_TWIN);
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
+        colour: std::sync::Arc::new(colour),
         through,
         through_rows,
         plane,
@@ -1272,6 +1286,8 @@ pub(crate) struct HostTexture {
     shape: [u32; 3],
     /// The bytes the host gives it.
     bytes: u64,
+    /// Current committed card bytes by slow-GPU diagnostic source.
+    source: Option<usize>,
     /// The host texture's resource flags, as made (a description never
     /// changes): what the list's moves and [`HostTexture::title_written`]
     /// read in place of asking the texture (`GetDesc`) at every use.
@@ -1726,6 +1742,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             );
         }
         let mut host = HostTexture::new(texture, layout);
+        if !crate::poolheap::is_placed(&host.texture) {
+            let in_pool = at != 0 && crate::regions::pool_range_of(at).is_some();
+            host.note_source(if in_pool { TEX_POOL_FALLBACK } else { TEX_DIRECT });
+        }
         host.filled = fills(&r.desc);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
@@ -1998,6 +2018,18 @@ pub(crate) fn census() -> Census {
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+const TEX_POOL_FALLBACK: usize = 0;
+const TEX_TWIN: usize = 1;
+const TEX_DIRECT: usize = 2;
+static TEXTURE_SOURCE_BYTES: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Committed card texture bytes by source: alias-pool fallback, depth twins,
+/// and direct host texture allocations.
+pub(crate) fn texture_source_bytes() -> [u64; 3] {
+    std::array::from_fn(|i| TEXTURE_SOURCE_BYTES[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// The bytes the host allocates for a texture described by `desc`.
 fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u64 {
     let Some(host) = crate::host::host() else {
@@ -2021,6 +2053,7 @@ impl HostTexture {
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
+            source: None,
             flags: desc.Flags.0 as u32,
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
@@ -2029,6 +2062,14 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+        }
+    }
+
+    fn note_source(&mut self, source: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.source.is_none() {
+            TEXTURE_SOURCE_BYTES[source].fetch_add(self.bytes, Relaxed);
+            self.source = Some(source);
         }
     }
 
@@ -2167,6 +2208,9 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        if let Some(source) = self.source {
+            TEXTURE_SOURCE_BYTES[source].fetch_sub(self.bytes, Relaxed);
+        }
         if !self.casts.is_empty() {
             use crate::formatviews::{N, sub};
             sub(N::Alive, 1);

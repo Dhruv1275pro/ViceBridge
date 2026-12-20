@@ -21,10 +21,12 @@
 //! ranges of copies gone before it. So the bytes of the copies alive
 //! (`Counts::live`) and of the heaps they keep (`Counts::kept`) are
 //! counted, and a heap is made only while the heaps kept, with it, stay
-//! within twice the copies alive and [`SLACK`] ([`may_grow`]). Past that a
+//! within twice the copies alive and [`SLACK`]. Past that a
 //! copy is committed on its own until copies are let go. So the heaps
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
+//! Under `LARP_LOW_RAM_HOST=1`, slack is smaller and the allocator releases
+//! its current empty heap as soon as its last copy is let go.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -42,6 +44,7 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+const LOW_RAM_SLACK: u64 = 16 << 20;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -60,6 +63,7 @@ static COUNTS: Counts = Counts {
 /// and the heap's turn as the one placed in are over.
 struct Book {
     counts: &'static Counts,
+    live: AtomicU64,
 }
 
 impl Drop for Book {
@@ -77,7 +81,16 @@ pub(crate) struct Placed {
 
 impl Drop for Placed {
     fn drop(&mut self) {
+        let last = self.book.live.fetch_sub(self.bytes, Relaxed) == self.bytes;
         self.book.counts.live.fetch_sub(self.bytes, Relaxed);
+        if last && crate::host::low_ram_host() {
+            let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            if slabs.now.as_ref().is_some_and(|now| {
+                Arc::ptr_eq(&now.book, &self.book) && now.book.live.load(Relaxed) == 0
+            }) {
+                slabs.now = None;
+            }
+        }
     }
 }
 
@@ -92,12 +105,12 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
+fn may_grow_with_slack(live: u64, kept: u64, size: u64, slack: u64) -> bool {
     kept.saturating_add(HEAP)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack)
 }
 
 /// The heap placed in now, and its next free offset.
@@ -133,22 +146,34 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
+            n.book.live.fetch_add(bytes, Relaxed);
             return Some((n.heap.clone(), at, placed));
         }
         // The last heap is let go here: the copies in it hold it.
         self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        let slack = if crate::host::low_ram_host() {
+            LOW_RAM_SLACK
+        } else {
+            SLACK
+        };
+        if !may_grow_with_slack(
+            counts.live.load(Relaxed),
+            counts.kept.load(Relaxed),
+            bytes,
+            slack,
+        ) {
             return None;
         }
         let heap = make()?;
         counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
+        let book = Arc::new(Book { counts, live: AtomicU64::new(0) });
         let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
             bytes,
         };
+        book.live.fetch_add(bytes, Relaxed);
         self.now = Some(Now {
             heap: heap.clone(),
             next: end,
@@ -171,6 +196,11 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .place(size, make)
+}
+
+/// Live copy bytes and bytes of slabs retained by their copies or current placement.
+pub(crate) fn bytes() -> [u64; 2] {
+    [COUNTS.live.load(Relaxed), COUNTS.kept.load(Relaxed)]
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -231,6 +261,13 @@ mod tests {
     fn the_largest_copy_fits_a_fresh_heap_many_times() {
         const { assert!(LARGEST <= HEAP / 16) };
         assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
+    }
+
+    #[test]
+    fn low_ram_slack_rejects_growth_earlier() {
+        let kept = 32 << 20;
+        assert!(may_grow_with_slack(0, kept, ALIGN, SLACK));
+        assert!(!may_grow_with_slack(0, kept, ALIGN, LOW_RAM_SLACK));
     }
 
     #[test]
