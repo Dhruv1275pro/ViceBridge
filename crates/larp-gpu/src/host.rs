@@ -4306,6 +4306,18 @@ fn top_slow_pipelines(
     items
 }
 
+fn all_slow_compute_and_rt_pipelines(
+    counts: &std::collections::HashMap<String, u32>,
+) -> Vec<(String, u32)> {
+    let mut items: Vec<(String, u32)> = counts
+        .iter()
+        .filter(|(label, _)| label.starts_with("compute(") || label.contains("[rt:"))
+        .map(|(label, count)| (label.clone(), *count))
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items
+}
+
 fn should_log_slow_gpu(
     state: &mut Option<(std::time::Instant, u64)>,
     now: std::time::Instant,
@@ -4328,16 +4340,6 @@ fn report_slow_gpu_submission(elapsed: std::time::Duration, queue: usize, runs: 
     if !slow_gpu_profile_on() || elapsed <= SLOW_GPU_THRESHOLD {
         return;
     }
-    static LAST_LOG: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
-    let skipped = {
-        let mut state = LAST_LOG.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(skipped) =
-            should_log_slow_gpu(&mut state, std::time::Instant::now(), SLOW_GPU_LOG_INTERVAL)
-        else {
-            return;
-        };
-        skipped
-    };
     let mut draws: u64 = 0;
     let mut dispatches: u64 = 0;
     let mut copy_resources: u64 = 0;
@@ -4361,6 +4363,33 @@ fn report_slow_gpu_submission(elapsed: std::time::Duration, queue: usize, runs: 
             *counts.entry(label.clone()).or_insert(0) += *count;
         }
     }
+    let expanded = elapsed > std::time::Duration::from_secs(1)
+        || (dispatches > 0 && elapsed > std::time::Duration::from_millis(500));
+    static LAST_LOG: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let skipped = if expanded {
+        0
+    } else {
+        let mut state = LAST_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(skipped) =
+            should_log_slow_gpu(&mut state, std::time::Instant::now(), SLOW_GPU_LOG_INTERVAL)
+        else {
+            return;
+        };
+        skipped
+    };
+    let all_compute = if expanded {
+        let all = all_slow_compute_and_rt_pipelines(&counts);
+        if all.is_empty() {
+            "none".to_owned()
+        } else {
+            all.iter()
+                .map(|(label, count)| format!("{count}x {label}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    } else {
+        String::new()
+    };
     let top = top_slow_pipelines(counts, 5);
     let top_text = if top.is_empty() {
         if runs.is_empty() {
@@ -4393,6 +4422,7 @@ fn report_slow_gpu_submission(elapsed: std::time::Duration, queue: usize, runs: 
         avail_ram_mb = %avail_ram_mb,
         skipped_slow = skipped,
         top_pipelines = %top_text,
+        all_compute = %all_compute,
         "gpu (LARP_PROFILE_SLOW_GPU): slow submission"
     );
 }
@@ -20425,6 +20455,25 @@ mod fault_address_tests {
         assert_eq!(is_oversized_dispatch(65_536, 1, 1, false), (true, 65_536));
         assert_eq!(is_oversized_dispatch(1024, 1024, 1, false), (true, 1 << 20));
         assert_eq!(is_oversized_dispatch(1, 1, 1, true), (true, 1));
+    }
+
+    #[test]
+    fn slow_gpu_expanded_pipeline_list_keeps_all_compute_and_rt_labels() {
+        let counts = std::collections::HashMap::from([
+            ("compute(compute:191ecaed66eea3b1)".to_owned(), 3),
+            ("compute(compute:b8f3f7979d6bbc50)".to_owned(), 1),
+            ("vertex/pixel(vertex:1d2c)[rt:slot-memory]".to_owned(), 2),
+            ("vertex/pixel(vertex:other,pixel:other)".to_owned(), 4),
+        ]);
+
+        assert_eq!(
+            all_slow_compute_and_rt_pipelines(&counts),
+            vec![
+                ("compute(compute:191ecaed66eea3b1)".to_owned(), 3),
+                ("compute(compute:b8f3f7979d6bbc50)".to_owned(), 1),
+                ("vertex/pixel(vertex:1d2c)[rt:slot-memory]".to_owned(), 2),
+            ]
+        );
     }
 
     #[test]
