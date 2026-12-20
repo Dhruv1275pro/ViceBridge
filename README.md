@@ -90,7 +90,7 @@ cargo build --release -p larp --target x86_64-pc-windows-msvc
 
 ## Credits & License
 
-ViceBridge is built with assistance from **Google Gemini** and **Antigravity** for code analysis, refactoring, and legacy D3D12 fallback implementation.
+ViceBridge is built with assistance from **Google Gemini**, **Antigravity**, and **Codex** for code analysis, refactoring, and legacy D3D12 fallback implementation.
 
 ### Upstream Lineage & Community Projects
 * **[nogueiraaaabb/aura](https://github.com/nogueiraaaabb/aura)** — Direct fork base (software ray-tracing workarounds, VRAM pinning, pacing, and crash fixes).
