@@ -64,9 +64,6 @@ const MOST: u64 = 32 << 20;
 /// callers requesting more fall back cleanly to committed resources.
 const LOW_RAM_PC_HEAP: u64 = 16 << 20;
 const LOW_RAM_PC_MOST: u64 = 16 << 20;
-/// Smaller card slabs under `LARP_LOW_RAM_HOST=1`; larger buffers are committed.
-const LOW_RAM_CARD_HEAP: u64 = 32 << 20;
-const LOW_RAM_CARD_MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -93,34 +90,38 @@ impl Kind {
 }
 
 fn pool_shape(kind: Kind, low_ram_host: bool) -> (u64, u64) {
-    if low_ram_host && kind == Kind::Card {
-        (LOW_RAM_CARD_HEAP, LOW_RAM_CARD_MOST)
-    } else if low_ram_host {
+    if low_ram_host && kind != Kind::Card {
         (LOW_RAM_PC_HEAP, LOW_RAM_PC_MOST)
     } else {
         (HEAP, MOST)
     }
 }
 
-fn keep_empty_spare(low_ram_host: bool) -> bool {
-    !low_ram_host
+fn keep_empty_spare(kind: usize, low_ram_host: bool) -> bool {
+    kind == Kind::Card as usize || !low_ram_host
 }
 
-fn should_release_heap(empty: bool, has_other_empty: bool, keep_spare: bool) -> bool {
-    empty && (!keep_spare || has_other_empty)
+fn should_release_heap(
+    kind: usize,
+    empty: bool,
+    has_other_empty: bool,
+    keep_spare: bool,
+    low_ram_host: bool,
+) -> bool {
+    let keep_low_ram_card = kind == Kind::Card as usize && low_ram_host;
+    empty && !keep_low_ram_card && (!keep_spare || has_other_empty)
 }
 
-/// Logs once at host startup when `LARP_LOW_RAM_HOST=1` shrinks slabs.
+/// Logs once at host startup when `LARP_LOW_RAM_HOST=1` shrinks PC-side slabs.
 pub(crate) fn log_low_ram_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     if crate::host::low_ram_host() {
         ONCE.call_once(|| {
             tracing::info!(
                 pc_slab_mb = LOW_RAM_PC_HEAP >> 20,
-                card_slab_mb = LOW_RAM_CARD_HEAP >> 20,
                 default_mb = HEAP >> 20,
                 keep_empty_spare = false,
-                "LARP_LOW_RAM_HOST: shrunk Card and PC slab sizes and disabled empty spares"
+                "LARP_LOW_RAM_HOST: shrunk Upload/ReadBack/Shared slab size and disabled PC-side empty spares"
             );
         });
     }
@@ -275,7 +276,7 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
-    let keep_spare = keep_empty_spare(crate::host::low_ram_host());
+    let keep_spare = keep_empty_spare(kind, crate::host::low_ram_host());
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
@@ -302,7 +303,13 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         } else {
             false
         };
-        if should_release_heap(empty, other_empty, keep_spare) {
+        if should_release_heap(
+            kind,
+            empty,
+            other_empty,
+            keep_spare,
+            crate::host::low_ram_host(),
+        ) {
             pool.heaps[heap].take()
         } else {
             None
@@ -535,12 +542,51 @@ mod tests {
         assert_eq!(pool_shape(Kind::ReadBack, true), (16 << 20, 16 << 20));
         assert_eq!(pool_shape(Kind::Shared, true), (16 << 20, 16 << 20));
 
-        assert!(keep_empty_spare(false));
-        assert!(!keep_empty_spare(true));
+        assert!(keep_empty_spare(Kind::Card as usize, true));
+        assert!(!keep_empty_spare(Kind::Upload as usize, true));
+        assert!(keep_empty_spare(Kind::Upload as usize, false));
 
-        assert!(!should_release_heap(true, false, true));
-        assert!(should_release_heap(true, true, true));
-        assert!(should_release_heap(true, false, false));
-        assert!(!should_release_heap(false, true, false));
+        assert!(!should_release_heap(
+            Kind::Upload as usize,
+            true,
+            false,
+            true,
+            false
+        ));
+        assert!(should_release_heap(
+            Kind::Upload as usize,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(should_release_heap(
+            Kind::Upload as usize,
+            true,
+            false,
+            false,
+            true
+        ));
+        assert!(!should_release_heap(
+            Kind::Upload as usize,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(!should_release_heap(
+            Kind::Card as usize,
+            true,
+            true,
+            true,
+            true
+        ));
+        assert!(should_release_heap(
+            Kind::Card as usize,
+            true,
+            true,
+            true,
+            false
+        ));
     }
 }
