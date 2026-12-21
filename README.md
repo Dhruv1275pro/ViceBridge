@@ -86,6 +86,8 @@ cd ViceBridge
 cargo build --release -p larp --target x86_64-pc-windows-msvc
 ```
 
+The build output is `target\x86_64-pc-windows-msvc\release\ViceBridge.exe` (the `larp` crate's binary target is named `ViceBridge`; the CI workflow copies it to `dist-out\bin\ViceBridge.exe`).
+
 ---
 
 ## Credits & License
