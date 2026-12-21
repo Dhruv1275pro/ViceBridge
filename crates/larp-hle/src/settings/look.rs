@@ -77,7 +77,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
+            ("look.section.output", &["*console", "+display_mode", "resolution", "+render_preset", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
@@ -396,13 +396,28 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
-            Some(&Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
+            Some(&Item::Start(i))
+                if matches!(super::extra::STARTS[i].key, "graphics_preset" | "render_preset") =>
+            {
+                let performance = super::extra::STARTS[i].key == "graphics_preset";
                 if act & CONFIRM != 0 {
-                    super::extra::toggle_performance_preset(s);
+                    if performance {
+                        super::extra::toggle_performance_preset(s);
+                    } else {
+                        super::extra::toggle_render_preset(s);
+                    }
                 } else if act & RIGHT != 0 {
-                    super::extra::apply_performance_preset(s);
+                    if performance {
+                        super::extra::apply_performance_preset(s);
+                    } else {
+                        super::extra::apply_render_preset(s);
+                    }
                 } else if act & (RESET | LEFT) != 0 {
-                    super::extra::restore_performance_preset(s);
+                    if performance {
+                        super::extra::restore_performance_preset(s);
+                    } else {
+                        super::extra::restore_render_preset(s);
+                    }
                 }
             }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
