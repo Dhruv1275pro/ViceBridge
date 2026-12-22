@@ -77,7 +77,19 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "+render_preset", "frame_rate", "sync_interval"]),
+            (
+                "look.section.output",
+                &[
+                    "*console",
+                    "+display_mode",
+                    "resolution",
+                    "+render_preset",
+                    "+render_preset_1080",
+                    "+render_preset_1440",
+                    "frame_rate",
+                    "sync_interval",
+                ],
+            ),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
@@ -396,28 +408,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
-            Some(&Item::Start(i))
-                if matches!(super::extra::STARTS[i].key, "graphics_preset" | "render_preset") =>
-            {
-                let performance = super::extra::STARTS[i].key == "graphics_preset";
+            Some(&Item::Start(i)) if super::extra::is_preset(super::extra::STARTS[i].key) => {
+                let key = super::extra::STARTS[i].key;
                 if act & CONFIRM != 0 {
-                    if performance {
-                        super::extra::toggle_performance_preset(s);
-                    } else {
-                        super::extra::toggle_render_preset(s);
-                    }
+                    super::extra::toggle_named_preset(s, key);
                 } else if act & RIGHT != 0 {
-                    if performance {
-                        super::extra::apply_performance_preset(s);
-                    } else {
-                        super::extra::apply_render_preset(s);
-                    }
+                    super::extra::apply_named_preset(s, key);
                 } else if act & (RESET | LEFT) != 0 {
-                    if performance {
-                        super::extra::restore_performance_preset(s);
-                    } else {
-                        super::extra::restore_render_preset(s);
-                    }
+                    super::extra::restore_named_preset(s, key);
                 }
             }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
@@ -772,14 +770,12 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if matches!(
-                o.key,
-                "display_mode"
-                    | "graphics_preset"
-                    | "ds_trigger_strength"
-                    | "ds_lightbar"
-                    | "haptics_gain"
-            ) || o.key.starts_with("panel_")
+            let mut notes = if super::extra::is_preset(o.key)
+                || matches!(
+                    o.key,
+                    "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+                )
+                || o.key.starts_with("panel_")
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
             {
                 Vec::new()
