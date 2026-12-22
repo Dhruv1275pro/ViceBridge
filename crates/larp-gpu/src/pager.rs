@@ -133,6 +133,12 @@ pub const STREAMING_PAUSE: u8 = 1 << 1;
 /// The least a loan raises the budget by past what its hand-out needs: room
 /// for the next hand-outs of the same wait without a loan each.
 const LOAN_STEP: u64 = 64 << 20;
+const LOW_RAM_LOAN_STEP: u64 = 16 << 20;
+/// Default headroom above the lowered pool budget that `LARP_STREAM_LOAN` may
+/// lend during `STREAMING_PAUSE` under `LARP_LOW_RAM_HOST=1` (unless overridden
+/// via `LARP_STREAM_LOAN_CAP_MB`), keeping the loan ceiling tight instead of
+/// growing toward the title's 3,977 MB console pool.
+const LOW_RAM_LOAN_HEADROOM: u64 = 384 << 20;
 
 /// The title's own pool budget and the lowered one ([`lower_budget`]); 0:
 /// none lowered (no loan).
@@ -326,10 +332,14 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(pool_budget) };
     BUDGET_FROM.store(from, Relaxed);
     if stream_loan_on() {
-        OWN.store(own & !0xFFFF, Relaxed);
+        let cap_env = std::env::var("LARP_STREAM_LOAN_CAP_MB").ok();
+        let ceiling = loan_ceiling_for(own, pool_budget, low_ram, cap_env.as_deref());
+        OWN.store(ceiling, Relaxed);
         LOWERED.store(pool_budget, Relaxed);
     }
+    let loan_cap_mb = stream_loan_on().then(|| OWN.load(Relaxed) >> 20);
     tracing::info!(
+        loan_ceiling_mb = loan_cap_mb,
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}{}; saved {} MB vs title pool), \
          its category budgets lowered for {} MB from {} MB to {} MB",
         own >> 20,
@@ -441,12 +451,13 @@ impl Locked {
         if CEILING.swap(own, Relaxed) == 0 {
             tracing::info!(
                 "streamed memory: the title holds the game for streaming with its pool full at {} MB: hand-outs \
-                 past the budget are lent in this pause, up to the title's own {} MB (LARP_STREAM_LOAN)",
+                 past the budget are lent in this pause, up to {} MB (LARP_STREAM_LOAN)",
                 budget >> 20,
                 own >> 20
             );
         }
-        let Some(to) = loan(self.used(), asked, budget, own) else {
+        let step = loan_step_for(crate::host::low_ram_host());
+        let Some(to) = loan_with_step(self.used(), asked, budget, own, step) else {
             return false;
         };
         self.set_budget(to);
@@ -492,13 +503,47 @@ impl Locked {
     }
 }
 
+fn loan_step_for(low_ram_host: bool) -> u64 {
+    if low_ram_host { LOW_RAM_LOAN_STEP } else { LOAN_STEP }
+}
+
+/// Effective ceiling for `LARP_STREAM_LOAN`: honors `LARP_STREAM_LOAN_CAP_MB`
+/// when set (clamped to `[lowered, own & !0xFFFF]`), otherwise caps to
+/// `lowered + LOW_RAM_LOAN_HEADROOM` under `LARP_LOW_RAM_HOST=1`, and keeps
+/// `own & !0xFFFF` on normal hosts.
+fn loan_ceiling_for(own: u64, lowered: u64, low_ram_host: bool, cap_mb_env: Option<&str>) -> u64 {
+    let own = own & !0xFFFF;
+    let lowered = (lowered & !0xFFFF).min(own);
+    if let Some(raw) = cap_mb_env.map(str::trim).filter(|v| !v.is_empty()) {
+        if let Ok(mb) = raw.parse::<u64>() {
+            let cap = mb.saturating_mul(1 << 20) & !0xFFFF;
+            return cap.min(own).max(lowered);
+        }
+        tracing::warn!(
+            value = raw,
+            "streamed memory: ignoring invalid LARP_STREAM_LOAN_CAP_MB (expected integer MiB)"
+        );
+    }
+    if low_ram_host {
+        lowered.saturating_add(LOW_RAM_LOAN_HEADROOM).min(own).max(lowered)
+    } else {
+        own
+    }
+}
+
 /// The budget a hand-out of `asked` bytes raises the pool's to in the
-/// streaming pause, with `used` in use: enough for it and [`LOAN_STEP`]
+/// streaming pause, with `used` in use: enough for it and `step`
 /// more, at most `ceiling`, never under `budget`; `None` where it would not
 /// fit under `ceiling`. Multiples of 64 KiB, as the title counts its use.
-fn loan(used: u64, asked: u64, budget: u64, ceiling: u64) -> Option<u64> {
+fn loan_with_step(used: u64, asked: u64, budget: u64, ceiling: u64, step: u64) -> Option<u64> {
     let need = used.checked_add(asked)?;
-    (need <= ceiling).then(|| (need.saturating_add(LOAN_STEP).min(ceiling).max(budget)) & !0xFFFF)
+    (need <= ceiling).then(|| (need.saturating_add(step).min(ceiling).max(budget)) & !0xFFFF)
+}
+
+/// [`loan_with_step`] with the default [`LOAN_STEP`].
+#[cfg(test)]
+fn loan(used: u64, asked: u64, budget: u64, ceiling: u64) -> Option<u64> {
+    loan_with_step(used, asked, budget, ceiling, LOAN_STEP)
 }
 
 /// The budget once the streaming pause is over, with `used` in use: down
@@ -1553,6 +1598,32 @@ mod tests {
         assert_eq!(pool_budget_plan(asked, own, false, None, true, air_8g), Some(expected_floor));
         // Explicit --stream-budget honors asked directly under LARP_LOW_RAM_HOST=1.
         assert_eq!(pool_budget_plan(asked, own, true, None, true, air_8g), Some(asked));
+    }
+
+    #[test]
+    fn loan_ceiling_and_step_stay_tight_under_low_ram_and_env_override() {
+        const MIB: u64 = 1 << 20;
+        let own = 3977 * MIB;
+        let lowered = 2047 * MIB;
+
+        // Default non-low-RAM keeps the title's own 3977 MB ceiling and 64 MiB step.
+        assert_eq!(loan_ceiling_for(own, lowered, false, None), own);
+        assert_eq!(loan_step_for(false), 64 * MIB);
+
+        // Low-RAM host caps ceiling well below 3977 MB and uses 16 MiB steps.
+        assert_eq!(loan_ceiling_for(own, lowered, true, None), 2431 * MIB);
+        assert_eq!(loan_step_for(true), 16 * MIB);
+        assert_eq!(
+            loan_with_step(2307 * MIB, 4 * MIB, 2307 * MIB, 2431 * MIB, loan_step_for(true)),
+            Some(2327 * MIB)
+        );
+
+        // LARP_STREAM_LOAN_CAP_MB overrides on either host and clamps to [lowered, own].
+        assert_eq!(loan_ceiling_for(own, lowered, true, Some("2200")), 2200 * MIB);
+        assert_eq!(loan_ceiling_for(own, lowered, false, Some("2304")), 2304 * MIB);
+        assert_eq!(loan_ceiling_for(own, lowered, true, Some("0")), lowered);
+        assert_eq!(loan_ceiling_for(own, lowered, true, Some("99999")), own);
+        assert_eq!(loan_ceiling_for(own, lowered, true, Some("bad")), 2431 * MIB);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

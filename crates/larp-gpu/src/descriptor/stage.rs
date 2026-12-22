@@ -2143,7 +2143,11 @@ fn sweep_table_incremental(
     if alloc_count == 0 {
         return 0;
     }
-    let budget = alloc_count.div_ceil(4);
+    let budget = if crate::host::low_ram_host() {
+        alloc_count
+    } else {
+        alloc_count.div_ceil(4)
+    };
     let start = cursor.load(Relaxed) % PAGES;
     let mut swept = 0usize;
     let mut next_cursor = start;

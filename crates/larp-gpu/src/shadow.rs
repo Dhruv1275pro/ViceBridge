@@ -1689,6 +1689,86 @@ pub(crate) fn let_go_idle() {
     // Mirrored entries in `BUFFERS` are never evicted here (even under
     // `LARP_LOW_RAM_HOST=1`) because bindless descriptor table slots may still
     // reference them across slow frames.
+    //
+    // By contrast, `Shadow::uploaded_copy` entries (`crate::bufobj::Object`
+    // still in class, title memory authoritative, GPU read-only) can be safely
+    // evicted when completely unreferenced (`Arc::strong_count == 1`, no host
+    // descriptor slot holds `s.buffer`, no open write lock) and idle across
+    // enough frames + wall-clock ms. If used again later, `lookup` recreates
+    // and re-uploads from title memory.
+    if !low_ram {
+        return;
+    }
+    let aggressive = crate::host::low_ram_pressure_aggressive();
+    let (up_idle_ms, up_idle_frames) = if aggressive { (2_000u64, 8u64) } else { (5_000u64, 16u64) };
+    let candidates: Vec<(u64, usize)> = {
+        let map = buffers();
+        map.iter()
+            .filter(|(_, e)| evictable_uploaded_copy(e, up_idle_ms, up_idle_frames))
+            .map(|(k, _)| *k)
+            .collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let gone_uploaded: Vec<Arc<Shadow>> = {
+        let mut map = buffers_mut();
+        let mut dropped = Vec::new();
+        for key in candidates {
+            let Some(e) = map.get_mut(&key) else {
+                continue;
+            };
+            if evictable_uploaded_copy(e, up_idle_ms, up_idle_frames)
+                && let Some(s) = e.shadow.take()
+            {
+                crate::descriptor::stage::changed(key.0, e.end);
+                dropped.push(s);
+            }
+        }
+        dropped
+    };
+    if !gone_uploaded.is_empty() {
+        let (went, bytes) = (
+            gone_uploaded.len(),
+            gone_uploaded.iter().map(|s| s.len.next_multiple_of(1 << 16)).sum::<u64>(),
+        );
+        crate::host::trail(|| {
+            format!(
+                "sweep: {went} idle uploaded buffer copies let go ({} MiB) under LARP_LOW_RAM_HOST",
+                bytes >> 20
+            )
+        });
+        for shadow in gone_uploaded {
+            let size = shadow.len.next_multiple_of(1 << 16) as usize;
+            crate::host::retire_release(size, shadow);
+        }
+    }
+}
+
+/// Whether a registered `BUFFERS` `Entry` holds an idle `Shadow::uploaded_copy`
+/// that can safely be evicted under `LARP_LOW_RAM_HOST=1` (recreated and
+/// re-uploaded from authoritative title memory if bound again later).
+fn evictable_uploaded_copy(e: &Entry, idle_ms: u64, idle_frames: u64) -> bool {
+    if e.taken {
+        return false;
+    }
+    let Some(object) = e.object.as_ref() else {
+        return false;
+    };
+    if !object.in_class() || object.lock_open() {
+        return false;
+    }
+    let Some(s) = e.shadow.as_ref() else {
+        return false;
+    };
+    s.uploaded.is_some()
+        && !s.fed
+        && !s.pieces
+        && !s.taken
+        && s.readback.is_none()
+        && Arc::strong_count(s) == 1
+        && crate::host::references(&s.buffer) == 1
+        && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames)
 }
 
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
@@ -1863,6 +1943,17 @@ impl Shadow {
         }
     }
 
+    /// Updates `used` at most once per frame for uploaded copies under
+    /// `LARP_LOW_RAM_HOST=1` so active buffers are never treated as idle.
+    fn note_used_throttled(&self) {
+        if crate::host::low_ram_host() && self.uploaded.is_some() {
+            let frame = crate::frame::current();
+            if (self.used.load(Ordering::Relaxed) >> 32) != frame {
+                crate::host::note_used(&self.used);
+            }
+        }
+    }
+
     /// A use by `list` of `len` bytes at `address` of a copy it asked for
     /// already ([`Shadow::refresh`]) with nothing emptied since
     /// (`HostList::refresh_key`): the list holds the copy and brings it up
@@ -1872,6 +1963,7 @@ impl Shadow {
     /// two uses).
     pub(crate) fn used_by(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         self.used_again();
+        self.note_used_throttled();
         if let Some(object) = &self.uploaded
             && object.lock_open()
             && list.note_open_use(object)
@@ -1946,6 +2038,7 @@ impl Shadow {
         // noted (the open-lock count), and the first use of each list said
         // to the open-lock diagnostic of the two watched rings.
         if let Some(object) = &self.uploaded {
+            self.note_used_throttled();
             if object.lock_open() && list.note_open_use(object) {
                 #[cfg(feature = "diagnostics")]
                 crate::bufobj::rings::used(object, address, asked, len, ask.who_words());
@@ -3878,7 +3971,14 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match OWNED_SENDS.try_lock() {
-        Ok(mut sends) => sends.staging.trim(finished, now),
+        Ok(mut sends) => {
+            if crate::host::low_ram_host() {
+                let idle_ms = if crate::host::low_ram_pressure_aggressive() { 500 } else { 1_500 };
+                sends.staging.trim_with(finished, now, idle_ms, true)
+            } else {
+                sends.staging.trim(finished, now)
+            }
+        }
         Err(_) => return,
     };
     if !released.is_empty() {
@@ -4558,7 +4658,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 }
                 match &entry.object {
                     // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
+                    Some(object) if object.in_class() => {
+                        shadow.note_used_throttled();
+                        return Some(shadow.clone());
+                    }
                     // One that left its class: once its uploaded copy is
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
@@ -4627,6 +4730,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 drop(map);
                 lost(copy);
                 note_small(&shadow);
+                shadow.note_used_throttled();
                 return Some(shadow);
             }
             // A taken buffer whose title memory holds bytes the CPU wrote

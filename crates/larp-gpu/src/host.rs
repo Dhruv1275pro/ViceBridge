@@ -1263,6 +1263,14 @@ fn should_sweep_before_submit(behind: bool, now: u64, last_swept: u64) -> bool {
     !behind || now > last_swept + SWEEP_SETTLE_MS
 }
 
+/// Whether a `LARP_LOW_RAM_HOST=1` host is currently under acute memory pressure
+/// (free physical RAM < 1.5 GiB or card usage at/above its target).
+pub(crate) fn low_ram_pressure_aggressive() -> bool {
+    low_ram_host()
+        && (available_physical_ram().is_some_and(|b| b < (1536 << 20))
+            || crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target()))
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 fn sweep() {
@@ -1282,8 +1290,12 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
     let finished = finished();
+    let aggressive = low_ram_pressure_aggressive();
+    trim_spare(now, aggressive);
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::heaps::trim_idle(finished, now, aggressive);
+    crate::ownedslab::trim_idle(now, aggressive);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -4643,7 +4655,7 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    kept: Vec<(T, u64, u64)>,
     bytes: u64,
 }
 
@@ -4654,20 +4666,36 @@ impl<T> Spare<T> {
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let at = self.kept.iter().rposition(|(_, s, _)| *s == size)?;
         self.bytes -= size;
         Some(self.kept.remove(at).0)
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
+    fn give(&mut self, thing: T, size: u64, most: u64, now_ms: u64) -> Option<T> {
         if self.bytes + size > most {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push((thing, size, now_ms));
         None
+    }
+
+    /// Removes items kept at least `idle_ms` without being taken.
+    fn trim_idle(&mut self, now_ms: u64, idle_ms: u64) -> Vec<(T, u64)> {
+        let mut removed = Vec::new();
+        let mut i = 0;
+        while i < self.kept.len() {
+            if now_ms.saturating_sub(self.kept[i].2) >= idle_ms {
+                let (item, size, _) = self.kept.swap_remove(i);
+                self.bytes -= size;
+                removed.push((item, size));
+            } else {
+                i += 1;
+            }
+        }
+        removed
     }
 }
 
@@ -4705,11 +4733,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         return;
     }
     let most = spare_most_for(low_ram_host());
+    let now = now_ms();
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, most) {
+            match spare.give(chunk, size, most, now) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -4724,6 +4753,33 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+/// Releases idle spare scratch chunks under `LARP_LOW_RAM_HOST=1`.
+fn trim_spare(now_ms: u64, aggressive: bool) {
+    if !low_ram_host() {
+        return;
+    }
+    let idle_ms = if aggressive { 500 } else { 2_000 };
+    let trimmed = {
+        let Ok(mut spare) = SPARE.try_lock() else { return };
+        spare.trim_idle(now_ms, idle_ms)
+    };
+    if !trimmed.is_empty() {
+        let count = trimmed.len();
+        let bytes: u64 = trimmed.iter().map(|(_, s)| *s).sum();
+        ALIVE[1].fetch_sub(count as u64, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+        ALIVE[3].fetch_sub(count as u64, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+        drop(trimmed);
+        tracing::debug!(
+            chunks = count,
+            mb = bytes >> 20,
+            aggressive,
+            "LARP_LOW_RAM_HOST: trimmed idle spare scratch chunks"
+        );
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -20482,5 +20538,19 @@ mod fault_address_tests {
         assert_eq!(spare_most_for(true), 16 << 20);
         assert_eq!(reaper_byte_budget_for(false), 64 << 20);
         assert_eq!(reaper_byte_budget_for(true), 16 << 20);
+    }
+
+    #[test]
+    fn spare_trim_idle_evicts_only_expired_items() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert!(spare.give(1, 4 << 20, 16 << 20, 100).is_none());
+        assert!(spare.give(2, 4 << 20, 16 << 20, 800).is_none());
+        assert_eq!(spare.bytes, 8 << 20);
+
+        let trimmed = spare.trim_idle(1_000, 500);
+        assert_eq!(trimmed, vec![(1, 4 << 20)]);
+        assert_eq!(spare.bytes, 4 << 20);
+        assert_eq!(spare.take(4 << 20), Some(2));
+        assert_eq!(spare.bytes, 0);
     }
 }

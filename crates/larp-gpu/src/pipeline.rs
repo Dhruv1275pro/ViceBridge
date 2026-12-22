@@ -629,42 +629,66 @@ pub(crate) fn host_counts() -> [u64; 4] {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-fn parse_skip_hashes(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|hash| !hash.is_empty())
-        .filter_map(|hash| {
-            if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                Some(hash.to_ascii_lowercase())
-            } else {
-                tracing::warn!(
-                    hash,
-                    "LARP_SKIP_PIPELINES: expects 16-digit shader hashes, this one is ignored"
-                );
-                None
+fn parse_skip_hashes_into(env_name: &str, value: &str, out: &mut Vec<String>) {
+    for raw in value.split(',').map(str::trim).filter(|hash| !hash.is_empty()) {
+        if raw.len() == 16 && raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            let lower = raw.to_ascii_lowercase();
+            if !out.contains(&lower) {
+                out.push(lower);
             }
-        })
-        .collect()
+        } else {
+            tracing::warn!(
+                env = env_name,
+                hash = raw,
+                "{env_name}: expects 16-digit shader hashes, this one is ignored"
+            );
+        }
+    }
 }
 
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
-    });
+fn skip_hashes() -> &'static [(String, std::sync::atomic::AtomicBool)] {
+    static HASHES: OnceLock<Vec<(String, std::sync::atomic::AtomicBool)>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let mut out = Vec::new();
+        for env_name in ["LARP_SKIP_SHADERS", "LARP_SKIP_PIPELINES"] {
+            if let Ok(value) = std::env::var(env_name) {
+                parse_skip_hashes_into(env_name, &value, &mut out);
+            }
+        }
+        out.into_iter()
+            .map(|h| (h, std::sync::atomic::AtomicBool::new(false)))
+            .collect()
+    })
+}
+
+fn skipped_entry(shaders: &[Arc<Shader>]) -> Option<&'static (String, std::sync::atomic::AtomicBool)> {
+    let hashes = skip_hashes();
     if hashes.is_empty() {
         return None;
     }
     shaders
         .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+        .find_map(|shader| hashes.iter().find(|(hash, _)| *hash == shader.hash))
+}
+
+pub(crate) fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    skipped_entry(shaders).map(|(hash, _)| hash.as_str())
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    if skip_hashes().is_empty() || this.is_null() {
+        return false;
+    }
+    let Some((hash, logged)) = skipped_entry(&pipeline(this).shaders) else {
+        return false;
+    };
+    if !logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            hash = %hash,
+            "skipping draws/dispatches for pipeline containing shader hash (LARP_SKIP_SHADERS / LARP_SKIP_PIPELINES)"
+        );
+    }
+    true
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1137,5 +1161,16 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+
+    #[test]
+    fn parse_skip_hashes_normalizes_deduplicates_and_ignores_invalid() {
+        let mut out = Vec::new();
+        super::parse_skip_hashes_into(
+            "LARP_SKIP_SHADERS",
+            " CABB87599722E59A , bad , 1234567890abcdef , cabb87599722e59a , ",
+            &mut out,
+        );
+        assert_eq!(out, vec!["cabb87599722e59a", "1234567890abcdef"]);
     }
 }

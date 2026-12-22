@@ -272,7 +272,14 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now),
+        Ok(mut feed) => {
+            if crate::host::low_ram_host() {
+                let idle_ms = if crate::host::low_ram_pressure_aggressive() { 500 } else { 1_500 };
+                feed.staging.trim_with(finished, now, idle_ms, true)
+            } else {
+                feed.staging.trim(finished, now)
+            }
+        }
         Err(_) => return,
     };
     if !released.is_empty() {

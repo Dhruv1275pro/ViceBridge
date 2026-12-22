@@ -61,6 +61,8 @@ static COUNTS: Counts = Counts {
 /// and the heap's turn as the one placed in are over.
 struct Book {
     counts: &'static Counts,
+    live: AtomicU64,
+    emptied_ms: AtomicU64,
 }
 
 impl Drop for Book {
@@ -79,6 +81,9 @@ pub(crate) struct Placed {
 impl Drop for Placed {
     fn drop(&mut self) {
         self.book.counts.live.fetch_sub(self.bytes, Relaxed);
+        if self.book.live.fetch_sub(self.bytes, Relaxed) == self.bytes {
+            self.book.emptied_ms.store(crate::host::now_ms(), Relaxed);
+        }
     }
 }
 
@@ -130,6 +135,7 @@ impl<H: Clone> Slabs<H> {
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
+            n.book.live.fetch_add(bytes, Relaxed);
             let placed = Placed {
                 book: n.book.clone(),
                 bytes,
@@ -143,7 +149,11 @@ impl<H: Clone> Slabs<H> {
         }
         let heap = make()?;
         counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
+        let book = Arc::new(Book {
+            counts,
+            live: AtomicU64::new(bytes),
+            emptied_ms: AtomicU64::new(0),
+        });
         let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
@@ -156,6 +166,14 @@ impl<H: Clone> Slabs<H> {
             book,
         });
         Some((heap, at, placed))
+    }
+
+    fn trim_idle_now(&mut self, now_ms: u64, idle_ms: u64) -> Option<Now<H>> {
+        let expired = self.now.as_ref().is_some_and(|now| {
+            now.book.live.load(Relaxed) == 0
+                && now_ms.saturating_sub(now.book.emptied_ms.load(Relaxed)) >= idle_ms
+        });
+        expired.then(|| self.now.take()).flatten()
     }
 }
 
@@ -177,6 +195,27 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 /// Live copy bytes and bytes of slabs retained by their copies or current placement.
 pub(crate) fn bytes() -> [u64; 2] {
     [COUNTS.live.load(Relaxed), COUNTS.kept.load(Relaxed)]
+}
+
+/// Releases the current placement slab under `LARP_LOW_RAM_HOST=1` once every
+/// placed copy in it has been dropped and the grace window has elapsed.
+pub(crate) fn trim_idle(now_ms: u64, aggressive: bool) {
+    if !crate::host::low_ram_host() {
+        return;
+    }
+    let idle_ms = if aggressive { 500 } else { 2_000 };
+    let released = match SLABS.try_lock() {
+        Ok(mut slabs) => slabs.trim_idle_now(now_ms, idle_ms),
+        Err(_) => return,
+    };
+    if released.is_some() {
+        drop(released);
+        tracing::debug!(
+            mb = HEAP >> 20,
+            aggressive,
+            "LARP_LOW_RAM_HOST: trimmed idle empty owned-copy slab"
+        );
+    }
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -240,7 +279,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn copies_and_heaps_are_counted_until_let_go() {
         let c = counts();
         let mut slabs = Slabs::<u32> {
@@ -260,6 +298,28 @@ mod tests {
         // The heap placed in now is still kept.
         assert_eq!(c.kept.load(Relaxed), HEAP);
         slabs.now = None;
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn idle_trim_releases_empty_current_slab_after_grace_window() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> {
+            counts: c,
+            now: None,
+        };
+        let placed = slabs.place(ALIGN, || Some(7)).unwrap();
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        // Live copy present -> not trimmed.
+        assert!(slabs.trim_idle_now(10_000, 500).is_none());
+        drop(placed);
+        // Empty, but before grace window -> still kept.
+        let emptied_at = slabs.now.as_ref().unwrap().book.emptied_ms.load(Relaxed);
+        assert!(slabs.trim_idle_now(emptied_at + 499, 500).is_none());
+        // Past grace window -> released.
+        let released = slabs.trim_idle_now(emptied_at + 500, 500);
+        assert!(released.is_some());
+        drop(released);
         assert_eq!(c.kept.load(Relaxed), 0);
     }
 

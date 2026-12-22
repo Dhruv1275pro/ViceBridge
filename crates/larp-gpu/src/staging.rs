@@ -71,8 +71,13 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    fn expired_after(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
+    }
+
+    #[cfg(test)]
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.expired_after(finished, now, IDLE_MS)
     }
 }
 
@@ -204,9 +209,27 @@ impl Staging {
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        self.trim_with(finished, now, IDLE_MS, false)
+    }
+
+    /// Variant of [`Staging::trim`] with a custom `idle_ms` and optional eviction
+    /// of `self.current` once reusable and expired (for `LARP_LOW_RAM_HOST=1`).
+    pub(crate) fn trim_with(
+        &mut self,
+        finished: u64,
+        now: u64,
+        idle_ms: u64,
+        trim_current: bool,
+    ) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            let is_current = Some(i) == self.current;
+            if (trim_current || !is_current)
+                && slot.as_mut().is_some_and(|a| a.usage.expired_after(finished, now, idle_ms))
+            {
+                if is_current {
+                    self.current = None;
+                }
                 released.push(slot.take().unwrap().buffer);
             }
         }
@@ -263,6 +286,11 @@ mod tests {
         assert!(!usage.expired(14, idle_since));
         assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
         assert!(usage.expired(14, idle_since + IDLE_MS));
+        // Shorter custom idle_ms trims sooner once reusable.
+        usage.idle_since = None;
+        assert!(!usage.expired_after(14, 1_000, 500));
+        assert!(!usage.expired_after(14, 1_499, 500));
+        assert!(usage.expired_after(14, 1_500, 500));
     }
 
     #[test]

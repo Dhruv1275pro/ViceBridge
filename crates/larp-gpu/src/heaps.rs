@@ -64,6 +64,15 @@ const MOST: u64 = 32 << 20;
 /// callers requesting more fall back cleanly to committed resources.
 const LOW_RAM_PC_HEAP: u64 = 16 << 20;
 const LOW_RAM_PC_MOST: u64 = 16 << 20;
+/// Smaller card slabs under `LARP_LOW_RAM_HOST=1` to cap per-heap fragmentation waste.
+const LOW_RAM_CARD_HEAP: u64 = 32 << 20;
+const LOW_RAM_CARD_MOST: u64 = 32 << 20;
+/// Idle grace windows before releasing empty heaps under `LARP_LOW_RAM_HOST=1`
+/// (once all submissions active at the time the heap emptied have finished).
+const LOW_RAM_PC_IDLE_MS: u64 = 1_000;
+const LOW_RAM_PC_AGGRESSIVE_IDLE_MS: u64 = 250;
+const LOW_RAM_CARD_IDLE_MS: u64 = 2_000;
+const LOW_RAM_CARD_AGGRESSIVE_IDLE_MS: u64 = 500;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -90,7 +99,9 @@ impl Kind {
 }
 
 fn pool_shape(kind: Kind, low_ram_host: bool) -> (u64, u64) {
-    if low_ram_host && kind != Kind::Card {
+    if low_ram_host && kind == Kind::Card {
+        (LOW_RAM_CARD_HEAP, LOW_RAM_CARD_MOST)
+    } else if low_ram_host {
         (LOW_RAM_PC_HEAP, LOW_RAM_PC_MOST)
     } else {
         (HEAP, MOST)
@@ -110,16 +121,39 @@ fn should_release_heap(
     empty && !low_ram_host && (!keep_spare || has_other_empty)
 }
 
-/// Logs once at host startup when `LARP_LOW_RAM_HOST=1` shrinks PC-side slabs.
+fn idle_trim_ms(kind: usize, aggressive: bool) -> u64 {
+    match (kind == Kind::Card as usize, aggressive) {
+        (true, true) => LOW_RAM_CARD_AGGRESSIVE_IDLE_MS,
+        (true, false) => LOW_RAM_CARD_IDLE_MS,
+        (false, true) => LOW_RAM_PC_AGGRESSIVE_IDLE_MS,
+        (false, false) => LOW_RAM_PC_IDLE_MS,
+    }
+}
+
+fn should_trim_empty_heap(
+    empty: bool,
+    emptied_sub: u64,
+    finished: u64,
+    empty_since_ms: Option<u64>,
+    now_ms: u64,
+    idle_ms: u64,
+) -> bool {
+    empty
+        && emptied_sub <= finished
+        && empty_since_ms.is_some_and(|since| now_ms.saturating_sub(since) >= idle_ms)
+}
+
+/// Logs once at host startup when `LARP_LOW_RAM_HOST=1` shrinks slabs.
 pub(crate) fn log_low_ram_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     if crate::host::low_ram_host() {
         ONCE.call_once(|| {
             tracing::info!(
                 pc_slab_mb = LOW_RAM_PC_HEAP >> 20,
+                card_slab_mb = LOW_RAM_CARD_HEAP >> 20,
                 default_mb = HEAP >> 20,
-                release_empty_pc_heaps = false,
-                "LARP_LOW_RAM_HOST: shrunk Upload/ReadBack/Shared slabs to 16 MiB and retained empty PC heaps"
+                idle_trim_empty_heaps = true,
+                "LARP_LOW_RAM_HOST: shrunk Card/PC slabs (32/16 MiB) and enabled idle empty-heap trimming"
             );
         });
     }
@@ -132,6 +166,10 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// When this heap became completely empty (`LARP_LOW_RAM_HOST=1` idle trim).
+    empty_since_ms: Option<u64>,
+    /// Last started submission when this heap became completely empty.
+    emptied_sub: u64,
 }
 
 impl Heap {
@@ -201,6 +239,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
+            h.empty_since_ms = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
@@ -248,7 +287,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if heap_size > len {
         free.insert(len, heap_size - len);
     }
-    let made = Heap { heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len };
+    let made = Heap {
+        heap: heap.clone(),
+        size: heap_size,
+        free,
+        free_bytes: heap_size - len,
+        empty_since_ms: None,
+        emptied_sub: 0,
+    };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -275,6 +321,7 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     let keep_spare = keep_empty_spare();
+    let low_ram = crate::host::low_ram_host();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
@@ -293,6 +340,10 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         let empty = h.empty();
+        if empty && low_ram {
+            h.empty_since_ms.get_or_insert_with(crate::host::now_ms);
+            h.emptied_sub = crate::host::started();
+        }
         let other_empty = if keep_spare && empty {
             pool.heaps
                 .iter()
@@ -301,12 +352,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         } else {
             false
         };
-        if should_release_heap(
-            empty,
-            other_empty,
-            keep_spare,
-            crate::host::low_ram_host(),
-        ) {
+        if should_release_heap(empty, other_empty, keep_spare, low_ram) {
             pool.heaps[heap].take()
         } else {
             None
@@ -318,6 +364,65 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
+    }
+}
+
+/// Releases empty heaps that have remained idle past their grace window under
+/// `LARP_LOW_RAM_HOST=1`, once every submission active when they emptied has
+/// finished. No-op when `LARP_LOW_RAM_HOST` is off.
+pub(crate) fn trim_idle(finished: u64, now_ms: u64, aggressive: bool) {
+    if !crate::host::low_ram_host() {
+        return;
+    }
+    let mut released: Vec<(crate::hostmem::Place, Heap)> = Vec::new();
+    {
+        let mut pools = pools();
+        for (kind, pool) in pools.iter_mut().enumerate() {
+            let idle_ms = idle_trim_ms(kind, aggressive);
+            let place = if kind == Kind::Card as usize {
+                crate::hostmem::Place::Card
+            } else {
+                crate::hostmem::Place::Pc
+            };
+            let mut keep_card_spare = kind == Kind::Card as usize && !aggressive;
+            for slot in &mut pool.heaps {
+                let trim = slot.as_ref().is_some_and(|h| {
+                    should_trim_empty_heap(
+                        h.empty(),
+                        h.emptied_sub,
+                        finished,
+                        h.empty_since_ms,
+                        now_ms,
+                        idle_ms,
+                    )
+                });
+                if !trim {
+                    continue;
+                }
+                if keep_card_spare {
+                    keep_card_spare = false;
+                    continue;
+                }
+                if let Some(h) = slot.take() {
+                    released.push((place, h));
+                }
+            }
+        }
+    }
+    if !released.is_empty() {
+        let count = released.len();
+        let bytes: u64 = released.iter().map(|(_, h)| h.size).sum();
+        for (place, h) in released {
+            crate::hostmem::heap_of_pieces_gone(place, h.size);
+            COUNT[3].fetch_add(1, Ordering::Relaxed);
+            drop(h);
+        }
+        tracing::debug!(
+            heaps = count,
+            mb = bytes >> 20,
+            aggressive,
+            "LARP_LOW_RAM_HOST: trimmed idle empty buffer heaps"
+        );
     }
 }
 
@@ -589,5 +694,17 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn empty_heap_idle_trim_waits_for_submissions_and_grace_window() {
+        // Not empty -> never trimmed.
+        assert!(!should_trim_empty_heap(false, 1, 5, Some(100), 10_000, 250));
+        // Emptied during an in-flight submission -> waits until finished catches up.
+        assert!(!should_trim_empty_heap(true, 10, 9, Some(100), 10_000, 250));
+        // Grace window not elapsed yet.
+        assert!(!should_trim_empty_heap(true, 10, 10, Some(1_000), 1_249, 250));
+        // Both submission and grace window satisfied -> trimmed.
+        assert!(should_trim_empty_heap(true, 10, 10, Some(1_000), 1_250, 250));
     }
 }
