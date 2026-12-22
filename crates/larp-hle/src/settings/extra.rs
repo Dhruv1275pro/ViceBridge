@@ -192,6 +192,15 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: None,
     },
+    Start {
+        key: "render_preset",
+        store: Store::Menu,
+        values: &[
+            ("480p", "look.preset.render.value"),
+            ("restore", "look.preset.render.restore"),
+        ],
+        first: None,
+    },
 ];
 
 pub(super) fn start(key: &str) -> Option<usize> {
@@ -284,6 +293,9 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
 pub(super) fn current(s: &State, i: usize) -> usize {
     if STARTS[i].key == "graphics_preset" {
         return usize::from(performance_backup_available(s));
+    }
+    if STARTS[i].key == "render_preset" {
+        return usize::from(render_backup_available(s));
     }
     let o = &STARTS[i];
     if o.key == "panel_shown" {
@@ -405,21 +417,60 @@ const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
     ("upscaler_mode", "ultra performance"),
     ("texture_detail", "2 levels down"),
 ];
-const PERFORMANCE_BACKUP_MARKER: &str = "performance_preset_backup";
+/// 1280x720 output at 2/3 render scale (853x480 internal, upscaled to 720p by
+/// the title's own temporal upscaler), with DLSS/FSR off and TAA on.
+const RENDER_PRESET_SETTINGS: &[(&str, &str)] = &[
+    ("resolution", "1280x720"),
+    ("scaling_mode", "2/3"),
+    ("upscaler", "off"),
+    ("taa", "2"),
+];
 
-fn performance_backup_key(key: &str) -> String {
-    format!("{PERFORMANCE_BACKUP_MARKER}_{key}")
+/// A reversible graphics preset: the options it sets, the key in the menu's
+/// file that marks it applied, and the locale prefix of its notes.
+struct Preset {
+    settings: &'static [(&'static str, &'static str)],
+    marker: &'static str,
+    note: &'static str,
+}
+
+const PERFORMANCE_PRESET: Preset = Preset {
+    settings: PERFORMANCE_SETTINGS,
+    marker: "performance_preset_backup",
+    note: "look.preset.performance",
+};
+const RENDER_PRESET: Preset = Preset {
+    settings: RENDER_PRESET_SETTINGS,
+    marker: "render_preset_backup",
+    note: "look.preset.render",
+};
+
+fn backup_key(preset: &Preset, key: &str) -> String {
+    format!("{}_{key}", preset.marker)
+}
+
+fn backup_available(s: &State, preset: &Preset) -> bool {
+    menu::value(s, preset.marker).as_deref() == Some("1")
+}
+
+fn preset_note(preset: &Preset, suffix: &str) -> String {
+    larp_core::i18n::text(&format!("{}.{suffix}", preset.note)).to_owned()
 }
 
 pub(super) fn performance_backup_available(s: &State) -> bool {
-    menu::value(s, PERFORMANCE_BACKUP_MARKER).as_deref() == Some("1")
+    backup_available(s, &PERFORMANCE_PRESET)
 }
 
-/// Apply only the two graphics options with a documented, direct performance
-/// trade-off. Save their previous values in menu_style.ini for later restore.
-pub(super) fn apply_performance_preset(s: &mut State) {
-    let had_backup = performance_backup_available(s);
-    let targets: Vec<(usize, &str, super::Pick)> = PERFORMANCE_SETTINGS
+pub(super) fn render_backup_available(s: &State) -> bool {
+    backup_available(s, &RENDER_PRESET)
+}
+
+/// Apply the preset's settings. Save their previous values in menu_style.ini
+/// for later restore. Options fixed by the environment are left alone.
+fn apply_preset(s: &mut State, preset: &Preset) {
+    let had_backup = backup_available(s, preset);
+    let targets: Vec<(usize, &str, super::Pick)> = preset
+        .settings
         .iter()
         .filter_map(|&(key, value)| {
             let index = s.opts.iter().position(|o| o.def.key == key)?;
@@ -432,7 +483,7 @@ pub(super) fn apply_performance_preset(s: &mut State) {
         .collect();
 
     if targets.is_empty() {
-        s.menu.note = Some(larp_core::i18n::text("look.preset.performance.fixed").to_owned());
+        s.menu.note = Some(preset_note(preset, "fixed"));
         return;
     }
 
@@ -443,28 +494,29 @@ pub(super) fn apply_performance_preset(s: &mut State) {
                 || "default".to_owned(),
                 |i| opt.def.choices[i].text.to_owned(),
             );
-            menu::set_value(s, &performance_backup_key(key), Some(&previous));
+            menu::set_value(s, &backup_key(preset, key), Some(&previous));
         }
-        menu::set_value(s, PERFORMANCE_BACKUP_MARKER, Some("1"));
+        menu::set_value(s, preset.marker, Some("1"));
     }
 
     for (index, _, value) in targets {
         menu::change(s, index, value);
     }
-    s.menu.note = Some(larp_core::i18n::text("look.preset.performance.applied").to_owned());
+    s.menu.note = Some(preset_note(preset, "applied"));
 }
 
-/// Restore the exact values captured before the first preset application.
-pub(super) fn restore_performance_preset(s: &mut State) {
-    if !performance_backup_available(s) {
-        s.menu.note = Some(larp_core::i18n::text("look.preset.performance.no_backup").to_owned());
+/// Restore the exact values captured before the first application.
+fn restore_preset(s: &mut State, preset: &Preset) {
+    if !backup_available(s, preset) {
+        s.menu.note = Some(preset_note(preset, "no_backup"));
         return;
     }
 
-    let previous: Vec<(usize, super::Pick)> = PERFORMANCE_SETTINGS
+    let previous: Vec<(usize, super::Pick)> = preset
+        .settings
         .iter()
         .filter_map(|&(key, _)| {
-            let value = menu::value(s, &performance_backup_key(key))?;
+            let value = menu::value(s, &backup_key(preset, key))?;
             let index = s.opts.iter().position(|o| o.def.key == key)?;
             Some((index, super::parse(s.opts[index].def, &value)?))
         })
@@ -473,19 +525,47 @@ pub(super) fn restore_performance_preset(s: &mut State) {
     for (index, value) in previous {
         menu::change(s, index, value);
     }
-    for &(key, _) in PERFORMANCE_SETTINGS {
-        menu::set_value(s, &performance_backup_key(key), None);
+    for &(key, _) in preset.settings {
+        menu::set_value(s, &backup_key(preset, key), None);
     }
-    menu::set_value(s, PERFORMANCE_BACKUP_MARKER, None);
-    s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
+    menu::set_value(s, preset.marker, None);
+    s.menu.note = Some(preset_note(preset, "restored"));
+}
+
+fn toggle_preset(s: &mut State, preset: &Preset) {
+    if backup_available(s, preset) {
+        restore_preset(s, preset);
+    } else {
+        apply_preset(s, preset);
+    }
+}
+
+/// Apply or restore the performance preset (ultra-performance upscaling and
+/// textures two levels down).
+pub(super) fn apply_performance_preset(s: &mut State) {
+    apply_preset(s, &PERFORMANCE_PRESET);
+}
+
+pub(super) fn restore_performance_preset(s: &mut State) {
+    restore_preset(s, &PERFORMANCE_PRESET);
 }
 
 pub(super) fn toggle_performance_preset(s: &mut State) {
-    if performance_backup_available(s) {
-        restore_performance_preset(s);
-    } else {
-        apply_performance_preset(s);
-    }
+    toggle_preset(s, &PERFORMANCE_PRESET);
+}
+
+/// Apply or restore the 480p -> 720p preset (1280x720 output at 2/3 render
+/// scale, the title's own upscaler with TAA on and DLSS/FSR off).
+pub(super) fn apply_render_preset(s: &mut State) {
+    apply_preset(s, &RENDER_PRESET);
+}
+
+pub(super) fn restore_render_preset(s: &mut State) {
+    restore_preset(s, &RENDER_PRESET);
+}
+
+pub(super) fn toggle_render_preset(s: &mut State) {
+    toggle_preset(s, &RENDER_PRESET);
 }
 
 // ---------------------------------------------------------------- restart
@@ -689,6 +769,129 @@ mod tests {
             );
             assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
         }
+    }
+
+    #[test]
+    fn render_preset_only_uses_known_picture_settings() {
+        for &(key, value) in RENDER_PRESET_SETTINGS {
+            let setting = larp_game::settings::SETTINGS
+                .iter()
+                .find(|setting| setting.key == key)
+                .unwrap_or_else(|| panic!("{key} setting"));
+            assert_eq!(
+                setting.page,
+                larp_game::settings::Page::Picture,
+                "{key} must remain a tested picture setting"
+            );
+            assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
+        }
+    }
+
+    fn render_state(dir: &std::path::Path) -> State {
+        State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
+            opts: larp_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                })
+                .collect(),
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    fn option_index(s: &State, key: &str) -> usize {
+        s.opts
+            .iter()
+            .position(|o| o.def.key == key)
+            .unwrap_or_else(|| panic!("{key} setting"))
+    }
+
+    fn choice_index(s: &State, key: &str, value: &str) -> super::super::Pick {
+        let opt = &s.opts[option_index(s, key)];
+        Some(
+            opt.def
+                .choices
+                .iter()
+                .position(|c| c.text == value)
+                .unwrap_or_else(|| panic!("{key} must offer {value}")),
+        )
+    }
+
+    #[test]
+    fn render_preset_switches_to_480p_up_to_720p_and_restores_previous_values() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-render-preset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = render_state(&dir);
+        let start = STARTS
+            .iter()
+            .position(|o| o.key == "render_preset")
+            .expect("render_preset option");
+
+        assert_eq!(current(&s, start), 0);
+        assert!(!render_backup_available(&s));
+
+        apply_render_preset(&mut s);
+        let resolution = option_index(&s, "resolution");
+        let scaling_mode = option_index(&s, "scaling_mode");
+        let upscaler = option_index(&s, "upscaler");
+        let taa = option_index(&s, "taa");
+        assert_eq!(s.opts[resolution].wanted, choice_index(&s, "resolution", "1280x720"));
+        assert_eq!(s.opts[scaling_mode].wanted, choice_index(&s, "scaling_mode", "2/3"));
+        assert_eq!(s.opts[upscaler].wanted, choice_index(&s, "upscaler", "off"));
+        assert_eq!(s.opts[taa].wanted, choice_index(&s, "taa", "2"));
+        assert!(render_backup_available(&s));
+        assert_eq!(current(&s, start), 1);
+        let saved = std::fs::read_to_string(dir.join("settings.ini")).unwrap_or_default();
+        for line in ["resolution = 1280x720", "scaling_mode = 2/3", "upscaler = off", "taa = 2"] {
+            assert!(saved.contains(line), "{line:?} not saved in {saved:?}");
+        }
+
+        restore_render_preset(&mut s);
+        for key in ["resolution", "scaling_mode", "upscaler", "taa"] {
+            let i = option_index(&s, key);
+            assert_eq!(s.opts[i].wanted, None, "{key} restored to default");
+        }
+        assert!(!render_backup_available(&s));
+        assert_eq!(current(&s, start), 0);
+        let menu = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        assert!(!menu.contains("render_preset_backup"), "{menu:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_preset_leaves_settings_fixed_by_the_environment_alone() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-render-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = render_state(&dir);
+        let resolution = option_index(&s, "resolution");
+        s.opts[resolution].env = Some(("1920x1080".to_owned(), 0.0));
+
+        apply_render_preset(&mut s);
+        assert_eq!(s.opts[resolution].wanted, None, "resolution is environment-fixed");
+        let scaling_mode = option_index(&s, "scaling_mode");
+        assert_eq!(s.opts[scaling_mode].wanted, choice_index(&s, "scaling_mode", "2/3"));
+        let menu = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        assert!(!menu.contains("render_preset_backup_resolution"), "{menu:?}");
+
+        restore_render_preset(&mut s);
+        let scaling_mode = option_index(&s, "scaling_mode");
+        assert_eq!(s.opts[scaling_mode].wanted, None);
+        let resolution = option_index(&s, "resolution");
+        assert_eq!(s.opts[resolution].wanted, None);
+        assert!(!render_backup_available(&s));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Alt+Enter keeps the mode it switched to in the menu's file, the way
