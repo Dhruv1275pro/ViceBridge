@@ -128,10 +128,11 @@ pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
 
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
 /// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
-/// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
-/// remain unused in this pool (Issues #7 & #14).
+/// UI targets, floored at 72 MiB for sub-720p presets so early `System Init`
+/// UI allocations never underflow. The title asserts at `+0x247AF2D` that at
+/// most `0x1FFFFF` bytes remain unused in this pool (Issues #7 & #14).
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    ui_pool_bytes_for_layout((3840, 2160), (w, h))
+    ui_pool_bytes_for_layout((3840, 2160), (w, h)).max(72 << 20)
 }
 
 pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
@@ -277,6 +278,7 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
         return;
     }
+    let exact = ui_pool_bytes_for_layout((3840, 2160), (w, h));
     let pool = ui_pool_bytes_for(w, h);
     let bytes = pool.to_le_bytes();
     let (rva, expected, replacement) = if series_s {
@@ -295,6 +297,17 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
     match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
         Ok(()) => {
+            if pool > exact {
+                // The 72 MiB floor for sub-720p presets can leave > 0x1FFFFF unused bytes
+                // relative to the two-surface sum; bypass the `+0x247AF2D` slack assert.
+                const UI_POOL_CHECK: usize = 0x0247_AF2B;
+                const STOCK_CHECK: [u8; 2] = [0x76, 0x01];
+                const OVERSIZED_OK: [u8; 2] = [0xEB, 0x01];
+                // SAFETY: verified retail build hash and expected `jbe +1` bytes before patching.
+                if let Err(e) = unsafe { larp_loader::patch(base + UI_POOL_CHECK, &STOCK_CHECK, &OVERSIZED_OK) } {
+                    tracing::warn!("hook: UI pool size check at title+{UI_POOL_CHECK:#x} not patched: {e}");
+                }
+            }
             tracing::info!(
                 width = w,
                 height = h,
@@ -334,9 +347,10 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
-        assert_eq!(ui_pool_bytes_for(960, 540), 0x0460_0000); // 70 MiB
-        assert_eq!(ui_pool_bytes_for(848, 480), 0x0440_0000); // 68 MiB
-        assert_eq!(ui_pool_bytes_for(640, 360), 0x0420_0000); // 66 MiB
+        assert_eq!(ui_pool_bytes_for(960, 540), 0x0480_0000); // 72 MiB floor (exact 70 MiB)
+        assert_eq!(ui_pool_bytes_for(848, 480), 0x0480_0000); // 72 MiB floor (exact 68 MiB)
+        assert_eq!(ui_pool_bytes_for(832, 480), 0x0480_0000); // 72 MiB floor (exact 68 MiB)
+        assert_eq!(ui_pool_bytes_for(640, 360), 0x0480_0000); // 72 MiB floor (exact 66 MiB)
         assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);

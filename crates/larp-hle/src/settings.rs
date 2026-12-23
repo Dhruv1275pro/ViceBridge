@@ -208,7 +208,7 @@ fn output_size_alias(text: &str) -> &str {
     } else if t.eq_ignore_ascii_case("540p") {
         "960x540"
     } else if t.eq_ignore_ascii_case("480p") {
-        "848x480"
+        "832x480"
     } else if t.eq_ignore_ascii_case("360p") {
         "640x360"
     } else {
@@ -1389,7 +1389,8 @@ mod tests {
         assert_eq!(parsed_dims("960x540"), Some((960, 540)));
         assert_eq!(parsed_dims("540p"), Some((960, 540)));
         assert_eq!(parsed_dims("848x480"), Some((848, 480)));
-        assert_eq!(parsed_dims("480p"), Some((848, 480)));
+        assert_eq!(parsed_dims("832x480"), Some((832, 480)));
+        assert_eq!(parsed_dims("480p"), Some((832, 480)));
         assert_eq!(parsed_dims("640x360"), Some((640, 360)));
         assert_eq!(parsed_dims("360p"), Some((640, 360)));
         assert_eq!(parsed_dims("4k"), Some((3840, 2160)));

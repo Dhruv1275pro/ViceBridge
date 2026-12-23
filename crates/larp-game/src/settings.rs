@@ -292,6 +292,7 @@ pub const SETTINGS: &[Setting] = &[
             c("1280x720", size(1280, 720)),
             c("960x540", size(960, 540)),
             c("848x480", size(848, 480)),
+            c("832x480", size(832, 480)),
             c("640x360", size(640, 360)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
