@@ -769,7 +769,17 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        let need_twin = r.layout[0] == LAYOUT_UNORDERED_ACCESS || r.layout[1] == LAYOUT_UNORDERED_ACCESS;
+        let Some((copy, twin)) = (!resource.is_null())
+            .then(|| {
+                if need_twin {
+                    crate::resource::host_side_with_twin(resource)
+                } else {
+                    crate::resource::host_side(resource)
+                }
+            })
+            .flatten()
+        else {
             self.refused += 1;
             return;
         };

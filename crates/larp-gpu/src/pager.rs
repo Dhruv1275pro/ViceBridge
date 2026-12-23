@@ -309,7 +309,16 @@ fn lower_budget() {
     }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     let keep_env = std::env::var("LARP_STREAM_KEEP_POOL").ok();
-    let Some(pool_budget) = pool_budget_plan(asked, own, from == BUDGET_ASKED, keep_env.as_deref(), low_ram, host_ram) else {
+    let pool_env = std::env::var("LARP_STREAM_POOL_MB").ok();
+    let Some(pool_budget) = pool_budget_plan(
+        asked,
+        own,
+        from == BUDGET_ASKED,
+        keep_env.as_deref(),
+        pool_env.as_deref(),
+        low_ram,
+        host_ram,
+    ) else {
         // The pool's own budget also admits the loads the categories' fit cannot give up: what
         // finishes a save, the map, the phone, a cut. Lowered, those are refused for as long as
         // the pool holds what it may not give back, and the title waits on them without end (a
@@ -345,7 +354,13 @@ fn lower_budget() {
         own >> 20,
         pool_budget >> 20,
         source,
-        if low_ram && keep_env.as_deref().is_none_or(|v| v.trim().is_empty()) {
+        if keep_env.as_deref().is_none_or(|v| v.trim().is_empty())
+            && pool_env
+                .as_deref()
+                .is_some_and(|v| v.trim().parse::<u64>().is_ok())
+        {
+            ", LARP_STREAM_POOL_MB"
+        } else if low_ram && keep_env.as_deref().is_none_or(|v| v.trim().is_empty()) {
             ", LARP_LOW_RAM_HOST"
         } else {
             ""
@@ -557,7 +572,10 @@ fn repaid(budget: u64, lowered: u64, used: u64) -> u64 {
 /// - `LARP_STREAM_KEEP_POOL=0|off` always lowers the pool to `asked` (with `LARP_STREAM_LOAN`
 ///   temporarily lending up to `own` during `STREAMING_PAUSE`).
 /// - Explicit `LARP_STREAM_KEEP_POOL=1|on` always keeps `own`.
-/// - When `LARP_STREAM_KEEP_POOL` is unset and `LARP_LOW_RAM_HOST=1`, shrinks `own` (3,977 MB)
+/// - When `LARP_STREAM_KEEP_POOL` is unset and `LARP_STREAM_POOL_MB` is set to an integer MiB,
+///   sets the pool to that value (64 KiB-aligned, clamped to `[asked.max(512 << 20), own]`)
+///   while leaving category budgets scaled to `asked`.
+/// - When both are unset and `LARP_LOW_RAM_HOST=1`, shrinks `own` (3,977 MB)
 ///   to `asked` (if `--stream-budget` was set) or a safe host-RAM floor (`1/4` of physical RAM,
 ///   ~2,048 MB on 8 GB) while category budgets stay at `asked` (341 MB) and `LARP_STREAM_LOAN`
 ///   prevents pause deadlocks.
@@ -566,11 +584,24 @@ fn pool_budget_plan(
     own: u64,
     explicit_stream_budget: bool,
     keep_pool_env: Option<&str>,
+    pool_mb_env: Option<&str>,
     low_ram_host: bool,
     host_ram: u64,
 ) -> Option<u64> {
     if let Some(raw) = keep_pool_env.map(str::trim).filter(|v| !v.is_empty()) {
         return (raw == "0" || raw.eq_ignore_ascii_case("off")).then_some(asked);
+    }
+    if let Some(raw) = pool_mb_env.map(str::trim).filter(|v| !v.is_empty()) {
+        if let Ok(mb) = raw.parse::<u64>() {
+            let min_pool = asked.max(512 << 20) & !0xFFFF;
+            let max_pool = own & !0xFFFF;
+            let target = (mb.saturating_mul(1 << 20) & !0xFFFF).clamp(min_pool.min(max_pool), max_pool);
+            return (target < own).then_some(target);
+        }
+        tracing::warn!(
+            value = raw,
+            "streamed memory: ignoring invalid LARP_STREAM_POOL_MB (expected integer MiB)"
+        );
     }
     if !low_ram_host {
         return None;
@@ -1587,17 +1618,51 @@ mod tests {
         let air_8g = 8191 * MIB;
 
         // Default (no LARP_LOW_RAM_HOST, unset env): keeps 3977 MB pool.
-        assert_eq!(pool_budget_plan(asked, own, false, None, false, air_8g), None);
+        assert_eq!(pool_budget_plan(asked, own, false, None, None, false, air_8g), None);
         // Explicit LARP_STREAM_KEEP_POOL=0: lowers to asked.
-        assert_eq!(pool_budget_plan(asked, own, false, Some("0"), false, air_8g), Some(asked));
-        assert_eq!(pool_budget_plan(asked, own, false, Some(" off "), true, air_8g), Some(asked));
-        // Explicit LARP_STREAM_KEEP_POOL=1 overrides LARP_LOW_RAM_HOST.
-        assert_eq!(pool_budget_plan(asked, own, false, Some("1"), true, air_8g), None);
+        assert_eq!(pool_budget_plan(asked, own, false, Some("0"), None, false, air_8g), Some(asked));
+        assert_eq!(pool_budget_plan(asked, own, false, Some(" off "), None, true, air_8g), Some(asked));
+        // Explicit LARP_STREAM_KEEP_POOL=1 overrides LARP_LOW_RAM_HOST and LARP_STREAM_POOL_MB.
+        assert_eq!(pool_budget_plan(asked, own, false, Some("1"), Some("1280"), true, air_8g), None);
         // LARP_LOW_RAM_HOST=1 with unset env shrinks 3977 MB pool to ~2048 MB (~1929 MB saved).
         let expected_floor = ((air_8g / 4) & !0xFFFF).max(512 << 20);
-        assert_eq!(pool_budget_plan(asked, own, false, None, true, air_8g), Some(expected_floor));
+        assert_eq!(pool_budget_plan(asked, own, false, None, None, true, air_8g), Some(expected_floor));
         // Explicit --stream-budget honors asked directly under LARP_LOW_RAM_HOST=1.
-        assert_eq!(pool_budget_plan(asked, own, true, None, true, air_8g), Some(asked));
+        assert_eq!(pool_budget_plan(asked, own, true, None, None, true, air_8g), Some(asked));
+
+        // LARP_STREAM_POOL_MB sets pool directly when LARP_STREAM_KEEP_POOL is unset,
+        // 64 KiB-aligned and clamped to [asked.max(512 MiB), own].
+        assert_eq!(
+            pool_budget_plan(256 * MIB, own, false, None, Some("1280"), true, air_8g),
+            Some(1280 * MIB)
+        );
+        assert_eq!(
+            pool_budget_plan(256 * MIB, own, false, None, Some(" 1536 "), false, air_8g),
+            Some(1536 * MIB)
+        );
+        // Values below asked.max(512 MiB) clamp up to the minimum.
+        assert_eq!(
+            pool_budget_plan(256 * MIB, own, false, None, Some("256"), true, air_8g),
+            Some(512 * MIB)
+        );
+        assert_eq!(
+            pool_budget_plan(768 * MIB, own, false, None, Some("600"), true, air_8g),
+            Some(768 * MIB)
+        );
+        // Values >= own keep own (None).
+        assert_eq!(
+            pool_budget_plan(256 * MIB, own, false, None, Some("99999"), true, air_8g),
+            None
+        );
+        // Invalid value falls back to LARP_LOW_RAM_HOST / default behavior.
+        assert_eq!(
+            pool_budget_plan(asked, own, false, None, Some("bad"), true, air_8g),
+            Some(expected_floor)
+        );
+        assert_eq!(
+            pool_budget_plan(asked, own, false, None, Some("bad"), false, air_8g),
+            None
+        );
     }
 
     #[test]

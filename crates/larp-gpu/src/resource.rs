@@ -420,7 +420,7 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = hosted_with(this, true, true)?;
     #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -438,7 +438,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = hosted_with(this, true, true)?;
     let twin = twin?;
     #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
@@ -1353,6 +1353,8 @@ struct Hosted {
     clear: Option<[u32; 5]>,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// The host refused (or does not support) a colour twin: not tried again.
+    twin_refused: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// Its contents come from the title's events (`crate::texevents`). Its
@@ -1688,12 +1690,19 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 fn hosted(this: This, make: bool) -> Option<Made> {
+    hosted_with(this, make, false)
+}
+
+/// [`hosted`], additionally creating the depth texture's colour twin lazily
+/// when `make_twin` is true and the texture is depth + unordered access.
+fn hosted_with(this: This, make: bool, make_twin: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let mut created_host = false;
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
@@ -1729,18 +1738,6 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
             )
         });
-        let twin = twin_texture(&r.desc, &texture);
-        // One line per depth texture with unordered access: its address is
-        // the one target dumps and the captured frame's list of commands
-        // name.
-        if r.desc.flags & 6 == 6 {
-            tracing::debug!(
-                resource = ?this,
-                desc = ?r.desc,
-                twin = twin.is_some(),
-                "depth textures: one with unordered access made"
-            );
-        }
         let mut host = HostTexture::new(texture, layout);
         if !crate::poolheap::is_placed(&host.texture) {
             let in_pool = at != 0 && crate::regions::pool_range_of(at).is_some();
@@ -1764,7 +1761,29 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
             crate::texevents::object_made(this, &host);
         }
-        *made = Some((host, twin));
+        *made = Some((host, None));
+        created_host = true;
+    }
+    if make_twin
+        && r.desc.flags & 6 == 6
+        && !r.host.twin_refused.load(Relaxed)
+        && let Some((host, twin)) = made.as_mut()
+        && twin.is_none()
+    {
+        let made_twin = twin_texture(&r.desc, &host.texture);
+        if made_twin.is_none() {
+            r.host.twin_refused.store(true, Relaxed);
+        }
+        // One line per depth texture with unordered access whose twin is requested.
+        tracing::debug!(
+            resource = ?this,
+            desc = ?r.desc,
+            twin = made_twin.is_some(),
+            "depth textures: one with unordered access made"
+        );
+        *twin = made_twin;
+    }
+    if created_host {
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2289,6 +2308,15 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     hosted(this, true)
 }
 
+/// Like [`host_side`], also lazily creating the colour twin for depth
+/// textures with unordered access.
+pub(crate) fn host_side_with_twin(this: This) -> Option<Made> {
+    if this.is_null() {
+        return None;
+    }
+    hosted_with(this, true, true)
+}
+
 /// Whether the host wrote texture `this` by a copy or resolve
 /// ([`Hosted::host_written`]). `this` is a live resource.
 pub(crate) fn host_wrote(this: This) -> bool {
@@ -2712,6 +2740,7 @@ fn new_resource(
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             refused: std::sync::atomic::AtomicBool::new(false),
+            twin_refused: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),

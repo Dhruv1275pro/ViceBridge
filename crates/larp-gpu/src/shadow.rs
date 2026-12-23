@@ -1700,28 +1700,41 @@ pub(crate) fn let_go_idle() {
         return;
     }
     let aggressive = crate::host::low_ram_pressure_aggressive();
-    let (up_idle_ms, up_idle_frames) = if aggressive { (2_000u64, 8u64) } else { (5_000u64, 16u64) };
-    let candidates: Vec<(u64, usize)> = {
+    let (up_idle_ms, up_idle_frames) = uploaded_idle_limits(aggressive);
+    let cap_bytes = uploaded_cap_bytes();
+    let live_bytes = UPLOADED_LIVE[1].load(Ordering::Relaxed);
+    let evictable: Vec<((u64, usize), u64, u64, bool)> = {
         let map = buffers();
         map.iter()
-            .filter(|(_, e)| evictable_uploaded_copy(e, up_idle_ms, up_idle_frames))
-            .map(|(k, _)| *k)
+            .filter_map(|(&key, e)| {
+                let (used, size) = evictable_uploaded_base(e)?;
+                let is_idle = crate::host::long_ago(used, up_idle_ms, up_idle_frames);
+                Some((key, used, size, is_idle))
+            })
             .collect()
     };
+    let candidates = select_uploaded_evictions(&evictable, live_bytes, cap_bytes);
     if candidates.is_empty() {
         return;
     }
     let gone_uploaded: Vec<Arc<Shadow>> = {
         let mut map = buffers_mut();
         let mut dropped = Vec::new();
-        for key in candidates {
+        let mut dropped_bytes = 0u64;
+        for (key, is_idle) in candidates {
             let Some(e) = map.get_mut(&key) else {
                 continue;
             };
-            if evictable_uploaded_copy(e, up_idle_ms, up_idle_frames)
+            let Some((used, size)) = evictable_uploaded_base(e) else {
+                continue;
+            };
+            let still_idle = is_idle && crate::host::long_ago(used, up_idle_ms, up_idle_frames);
+            let still_over_cap = UPLOADED_LIVE[1].load(Ordering::Relaxed).saturating_sub(dropped_bytes) > cap_bytes;
+            if (still_idle || still_over_cap)
                 && let Some(s) = e.shadow.take()
             {
                 crate::descriptor::stage::changed(key.0, e.end);
+                dropped_bytes = dropped_bytes.saturating_add(size);
                 dropped.push(s);
             }
         }
@@ -1734,7 +1747,7 @@ pub(crate) fn let_go_idle() {
         );
         crate::host::trail(|| {
             format!(
-                "sweep: {went} idle uploaded buffer copies let go ({} MiB) under LARP_LOW_RAM_HOST",
+                "sweep: {went} idle/over-cap uploaded buffer copies let go ({} MiB) under LARP_LOW_RAM_HOST",
                 bytes >> 20
             )
         });
@@ -1745,30 +1758,82 @@ pub(crate) fn let_go_idle() {
     }
 }
 
-/// Whether a registered `BUFFERS` `Entry` holds an idle `Shadow::uploaded_copy`
-/// that can safely be evicted under `LARP_LOW_RAM_HOST=1` (recreated and
-/// re-uploaded from authoritative title memory if bound again later).
-fn evictable_uploaded_copy(e: &Entry, idle_ms: u64, idle_frames: u64) -> bool {
+const DEFAULT_UPLOADED_CAP_BYTES: u64 = 96 << 20;
+
+fn uploaded_idle_limits(aggressive: bool) -> (u64, u64) {
+    if aggressive { (500, 3) } else { (5_000, 16) }
+}
+
+fn uploaded_cap_bytes_from(raw: Option<&str>) -> u64 {
+    if let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) {
+        if let Ok(mb) = raw.parse::<u64>() {
+            return mb.saturating_mul(1 << 20);
+        }
+        tracing::warn!(
+            value = raw,
+            "buffer objects: ignoring invalid LARP_UPLOADED_CAP_MB (expected integer MiB)"
+        );
+    }
+    DEFAULT_UPLOADED_CAP_BYTES
+}
+
+fn uploaded_cap_bytes() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| uploaded_cap_bytes_from(std::env::var("LARP_UPLOADED_CAP_MB").ok().as_deref()))
+}
+
+/// Selects uploaded-copy keys to evict: all idle entries, plus the oldest
+/// non-idle entries by `(used, key)` until `live_bytes - evicted <= cap_bytes`.
+fn select_uploaded_evictions(
+    evictable: &[((u64, usize), u64, u64, bool)],
+    live_bytes: u64,
+    cap_bytes: u64,
+) -> Vec<((u64, usize), bool)> {
+    let mut selected = Vec::new();
+    let mut idle_bytes = 0u64;
+    let mut active = Vec::new();
+    for &(key, used, size, is_idle) in evictable {
+        if is_idle {
+            selected.push((key, true));
+            idle_bytes = idle_bytes.saturating_add(size);
+        } else {
+            active.push((used, key, size));
+        }
+    }
+    let excess = live_bytes.saturating_sub(idle_bytes).saturating_sub(cap_bytes);
+    if excess > 0 && !active.is_empty() {
+        active.sort_unstable_by_key(|&(used, key, _)| (used, key));
+        let mut reclaimed = 0u64;
+        for (_, key, size) in active {
+            if reclaimed >= excess {
+                break;
+            }
+            selected.push((key, false));
+            reclaimed = reclaimed.saturating_add(size);
+        }
+    }
+    selected
+}
+
+/// Returns `(used_moment, aligned_size)` if a registered `BUFFERS` `Entry` holds
+/// an evictable `Shadow::uploaded_copy` under `LARP_LOW_RAM_HOST=1`.
+fn evictable_uploaded_base(e: &Entry) -> Option<(u64, u64)> {
     if e.taken {
-        return false;
+        return None;
     }
-    let Some(object) = e.object.as_ref() else {
-        return false;
-    };
+    let object = e.object.as_ref()?;
     if !object.in_class() || object.lock_open() {
-        return false;
+        return None;
     }
-    let Some(s) = e.shadow.as_ref() else {
-        return false;
-    };
-    s.uploaded.is_some()
+    let s = e.shadow.as_ref()?;
+    (s.uploaded.is_some()
         && !s.fed
         && !s.pieces
         && !s.taken
         && s.readback.is_none()
         && Arc::strong_count(s) == 1
-        && crate::host::references(&s.buffer) == 1
-        && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames)
+        && crate::host::references(&s.buffer) == 1)
+        .then(|| (s.used.load(Ordering::Relaxed), s.len.next_multiple_of(1 << 16)))
 }
 
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
@@ -5399,5 +5464,35 @@ mod grid_start_tests {
         assert_eq!(idle_eviction_limits(false, true, 10_000), (10_000, 2_000, 4));
         assert_eq!(idle_eviction_limits(true, false, 10_000), (3_000, 1_500, 3));
         assert_eq!(idle_eviction_limits(true, true, 10_000), (1_000, 500, 2));
+    }
+
+    #[test]
+    fn uploaded_copy_lru_cap_and_aggressive_idle_limits() {
+        use super::{
+            DEFAULT_UPLOADED_CAP_BYTES, select_uploaded_evictions, uploaded_cap_bytes_from,
+            uploaded_idle_limits,
+        };
+        const MIB: u64 = 1 << 20;
+        assert_eq!(uploaded_idle_limits(false), (5_000, 16));
+        assert_eq!(uploaded_idle_limits(true), (500, 3));
+
+        assert_eq!(uploaded_cap_bytes_from(None), DEFAULT_UPLOADED_CAP_BYTES);
+        assert_eq!(uploaded_cap_bytes_from(Some("64")), 64 * MIB);
+        assert_eq!(uploaded_cap_bytes_from(Some(" 0 ")), 0);
+        assert_eq!(uploaded_cap_bytes_from(Some("bad")), DEFAULT_UPLOADED_CAP_BYTES);
+
+        let evictable = [
+            ((0x1000, 1), 300, 40 * MIB, false),
+            ((0x2000, 1), 100, 30 * MIB, false),
+            ((0x3000, 1), 200, 50 * MIB, false),
+            ((0x4000, 1), 50, 20 * MIB, true),
+        ];
+        // Live = 140 MiB, idle = 20 MiB -> 120 MiB remaining, cap = 64 MiB -> need >= 56 MiB from active.
+        // Oldest active: (0x2000, 30 MiB) then (0x3000, 50 MiB) => 80 MiB reclaimed, stops before 0x1000.
+        let picked = select_uploaded_evictions(&evictable, 140 * MIB, 64 * MIB);
+        assert_eq!(
+            picked,
+            vec![((0x4000, 1), true), ((0x2000, 1), false), ((0x3000, 1), false)]
+        );
     }
 }

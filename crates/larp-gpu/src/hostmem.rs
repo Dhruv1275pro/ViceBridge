@@ -377,6 +377,23 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
+fn is_over_budget_for(
+    groups: Option<[[u64; 4]; 2]>,
+    tracked_card: Option<u64>,
+    figures: Option<(u64, u64)>,
+    low_ram_host: bool,
+) -> bool {
+    if low_ram_host {
+        if let Some(tracked) = tracked_card {
+            return groups.is_some_and(|[own, _]| own[1].max(tracked) > own[0]);
+        }
+        if let Some((used, budget)) = figures {
+            return used > budget;
+        }
+    }
+    groups.is_some_and(|[own, _]| own[1] > own[0])
+}
+
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
@@ -389,7 +406,12 @@ pub(crate) fn second() {
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
-    let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
+    let low_ram = crate::host::low_ram_host();
+    let figures = low_ram
+        .then(crate::cardmem::figures)
+        .flatten()
+        .map(|f| (f.used, f.budget));
+    let over = is_over_budget_for(groups, None, figures, low_ram);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
@@ -423,10 +445,10 @@ pub(crate) fn slow_gpu_breakdown() {
         return;
     }
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
-    let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
+    let account = now();
+    let over = is_over_budget_for(groups, Some(account.total(Place::Card)), None, crate::host::low_ram_host());
     let was_over = SLOW_OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    let account = now();
     let kept = crate::mips::kept_bytes();
     let commit = crate::host::private_bytes();
     let avail_ram = crate::host::available_physical_ram();
@@ -667,5 +689,15 @@ mod tests {
             line.contains("scratch_upload=244 (bind=32/12 upload=0/48 rb=8 free=16/128)"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn low_ram_host_over_budget_uses_max_of_dxgi_and_tracked_card() {
+        const MIB: u64 = 1 << 20;
+        let groups = Some([[768 * MIB, 250 * MIB, 0, 0], [4096 * MIB, 0, 0, 0]]);
+        assert!(!is_over_budget_for(groups, Some(3442 * MIB), None, false));
+        assert!(is_over_budget_for(groups, Some(3442 * MIB), None, true));
+        assert!(!is_over_budget_for(groups, Some(500 * MIB), None, true));
+        assert!(is_over_budget_for(groups, None, Some((3442 * MIB, 768 * MIB)), true));
     }
 }
