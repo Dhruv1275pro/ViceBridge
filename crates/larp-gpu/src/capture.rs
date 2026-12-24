@@ -217,13 +217,25 @@ fn world_on() -> bool {
 /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// Whether any presented frame has run at least 500 host draws (the title's
+/// first 3D frames, regardless of `LARP_CAPTURE_WORLD`).
+static WORLD_ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn world_entered() -> bool {
+    WORLD_ENTERED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// At the present of `frame`: the draws run on the host so far.
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    let frame_draws = drawn.saturating_sub(before);
+    if frame_draws >= 500 && !WORLD_ENTERED.load(Relaxed) {
+        WORLD_ENTERED.store(true, Relaxed);
+    }
     if world_on()
-        && drawn.saturating_sub(before) >= 500
+        && frame_draws >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
     {
         tracing::debug!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);

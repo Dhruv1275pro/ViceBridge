@@ -382,9 +382,21 @@ fn sleep_enabled() -> bool {
     })
 }
 
+static IN_PLAY: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title's in-game update tick (`frame_game_state_ingame_tick_q`)
+/// has run at least once in this session (works on all GPUs, even when NVAPI
+/// Reflex is unavailable).
+pub(crate) fn in_play() -> bool {
+    IN_PLAY.load(Relaxed)
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    if !IN_PLAY.load(Relaxed) {
+        IN_PLAY.store(true, Relaxed);
+    }
     let Some(api) = api() else { return };
     let frame = number();
     if sleep_enabled() {

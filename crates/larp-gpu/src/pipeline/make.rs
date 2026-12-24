@@ -964,6 +964,84 @@ fn feeds_always() -> bool {
     crate::host::d3d12_gbv_on()
 }
 
+/// Interval between periodic watchdog heartbeats while the game is running in
+/// 3D/play and [`keep_watchdog_fed`] is enabled (the title's watchdog ends the
+/// process after ~30 s without a heartbeat change).
+const PLAY_WATCHDOG_FEED_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Whether `LARP_KEEP_WATCHDOG_FED` keeps feeding the title's watchdog
+/// periodically while the game is in 3D/play: defaults to `low_ram_host`
+/// (enabled when `LARP_LOW_RAM_HOST=1`), overridable via `1`/`on`/`true`/`yes`
+/// or `0`/`off`/`false`/`no`.
+fn keep_watchdog_fed_for(value: Option<&str>, low_ram_host: bool) -> bool {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => {
+                tracing::warn!("LARP_KEEP_WATCHDOG_FED: {v:?} is not a switch word, read as on; use 1 or 0");
+                true
+            }
+        },
+        None => low_ram_host,
+    }
+}
+
+fn keep_watchdog_fed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        keep_watchdog_fed_for(
+            std::env::var("LARP_KEEP_WATCHDOG_FED").ok().as_deref(),
+            crate::host::low_ram_host(),
+        )
+    })
+}
+
+fn in_play_for_watchdog_state(phases_done: bool, reflex_in_play: bool, world_entered: bool) -> bool {
+    phases_done || reflex_in_play || world_entered
+}
+
+/// Whether the game has entered 3D/play (render phases built, an in-game tick
+/// ran, or a 3D frame with >= 500 draws was presented).
+fn in_play_for_watchdog() -> bool {
+    in_play_for_watchdog_state(
+        PHASES_DONE.load(Ordering::Relaxed),
+        crate::reflex::in_play(),
+        crate::capture::world_entered(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchdogFeed {
+    None,
+    Immediate,
+    PlayKeepalive,
+}
+
+struct WatchdogFeedInput {
+    at: usize,
+    immediate: bool,
+    keep_fed_in_play: bool,
+    in_play: bool,
+    since_last_feed: Option<Duration>,
+}
+
+fn watchdog_feed_action(input: WatchdogFeedInput) -> WatchdogFeed {
+    if input.at == 0 {
+        return WatchdogFeed::None;
+    }
+    if input.immediate {
+        return WatchdogFeed::Immediate;
+    }
+    if input.keep_fed_in_play
+        && input.in_play
+        && input.since_last_feed.is_none_or(|d| d >= PLAY_WATCHDOG_FEED_INTERVAL)
+    {
+        return WatchdogFeed::PlayKeepalive;
+    }
+    WatchdogFeed::None
+}
+
 /// Title threads waiting in [`wait_for`] now.
 static IN_WAIT: AtomicU64 = AtomicU64::new(0);
 
@@ -1223,10 +1301,12 @@ fn tell_episode() {
 }
 
 /// Starts, once, the thread that feeds the title's watchdog twice a second
-/// while pipelines are queued or being made ([`WAITING`]) or a title thread
-/// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
-/// as when the title advances: the watchdog ends the title after 30 seconds
-/// without a change), and ends the wait episodes ([`end_episode`]).
+/// while pipelines are queued or being made ([`WAITING`]), a title thread
+/// waits for one, during low-RAM relay card waits, periodically (~1 s) while
+/// running in 3D/play when [`keep_watchdog_fed`] is enabled, or all the time
+/// ([`feeds_always`]) (its heartbeat changes, as when the title advances: the
+/// watchdog ends the title after 30 seconds without a change), and ends the
+/// wait episodes ([`end_episode`]).
 ///
 /// While the queue is not empty, and not only while a title thread waits
 /// in here: at its start the title maps its memory pool for some hundred
@@ -1240,31 +1320,48 @@ fn feeder() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
+            let mut play_fed = false;
+            let mut last_fed: Option<Instant> = None;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
+                let now = Instant::now();
                 let at = HEARTBEAT.load(Ordering::Relaxed);
-                if at != 0
-                    && (WAITING.load(Ordering::Relaxed) != 0
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || (crate::host::low_ram_host() && crate::stall::relay_card_waiting())
-                        || AT_PHASES.load(Ordering::Relaxed)
-                        || feeds_always())
-                {
+                let low_ram_card_wait = crate::host::low_ram_host() && crate::stall::relay_card_waiting();
+                let immediate = WAITING.load(Ordering::Relaxed) != 0
+                    || IN_WAIT.load(Ordering::Relaxed) != 0
+                    || low_ram_card_wait
+                    || AT_PHASES.load(Ordering::Relaxed)
+                    || feeds_always();
+                let action = watchdog_feed_action(WatchdogFeedInput {
+                    at,
+                    immediate,
+                    keep_fed_in_play: keep_watchdog_fed(),
+                    in_play: in_play_for_watchdog(),
+                    since_last_feed: last_fed.map(|t| now.saturating_duration_since(t)),
+                });
+                if action != WatchdogFeed::None {
                     // SAFETY: the heartbeat of this build of the title
                     // (`larp_loader::watchdog_heartbeat`), an aligned
                     // 8-byte value in its mapped data; the title only
                     // stores times there and compares them.
                     unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
                     FEEDS.fetch_add(1, Ordering::Relaxed);
-                    if !fed {
+                    last_fed = Some(now);
+                    if action == WatchdogFeed::Immediate && !fed {
                         fed = true;
                         if feeds_always() {
                             tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
-                        } else if crate::host::low_ram_host() && crate::stall::relay_card_waiting() {
+                        } else if low_ram_card_wait {
                             tracing::info!("title's watchdog: fed during a low-RAM card wait");
                         } else {
                             tracing::info!("title's watchdog: fed while pipelines are being made");
                         }
+                    } else if action == WatchdogFeed::PlayKeepalive && !play_fed {
+                        play_fed = true;
+                        tracing::info!(
+                            low_ram_host = crate::host::low_ram_host(),
+                            "title's watchdog: keeping fed periodically in 3D/play (LARP_KEEP_WATCHDOG_FED)"
+                        );
                     }
                 }
                 end_episode();
@@ -3904,5 +4001,118 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+}
+
+#[cfg(test)]
+mod watchdog_feed_tests {
+    use super::{
+        PLAY_WATCHDOG_FEED_INTERVAL, WatchdogFeed, WatchdogFeedInput,
+        in_play_for_watchdog_state, keep_watchdog_fed_for, watchdog_feed_action,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn keep_watchdog_fed_defaults_to_low_ram_host_and_honors_overrides() {
+        assert!(!keep_watchdog_fed_for(None, false));
+        assert!(!keep_watchdog_fed_for(Some(""), false));
+        assert!(keep_watchdog_fed_for(None, true));
+        assert!(keep_watchdog_fed_for(Some("  "), true));
+
+        for on in ["1", " 1 ", "on", "ON", "true", "Yes"] {
+            assert!(keep_watchdog_fed_for(Some(on), false), "{on}");
+            assert!(keep_watchdog_fed_for(Some(on), true), "{on}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!keep_watchdog_fed_for(Some(off), false), "{off}");
+            assert!(!keep_watchdog_fed_for(Some(off), true), "{off}");
+        }
+    }
+
+    #[test]
+    fn in_play_for_watchdog_tracks_3d_and_play_signals() {
+        assert!(!in_play_for_watchdog_state(false, false, false));
+        assert!(in_play_for_watchdog_state(true, false, false));
+        assert!(in_play_for_watchdog_state(false, true, false));
+        assert!(in_play_for_watchdog_state(false, false, true));
+    }
+
+    #[test]
+    fn play_keepalive_feeds_periodically_only_in_play_when_enabled() {
+        let addr = 0x1000;
+        assert_eq!(
+            watchdog_feed_action(WatchdogFeedInput {
+                at: 0,
+                immediate: true,
+                keep_fed_in_play: true,
+                in_play: true,
+                since_last_feed: None,
+            }),
+            WatchdogFeed::None
+        );
+        // Immediate wait/compile conditions always take precedence.
+        assert_eq!(
+            watchdog_feed_action(WatchdogFeedInput {
+                at: addr,
+                immediate: true,
+                keep_fed_in_play: false,
+                in_play: false,
+                since_last_feed: None,
+            }),
+            WatchdogFeed::Immediate
+        );
+        // Before 3D/play, keepalive does not fire with no wait active.
+        assert_eq!(
+            watchdog_feed_action(WatchdogFeedInput {
+                at: addr,
+                immediate: false,
+                keep_fed_in_play: true,
+                in_play: false,
+                since_last_feed: None,
+            }),
+            WatchdogFeed::None
+        );
+        // Disabled in 3D/play does not feed when idle.
+        assert_eq!(
+            watchdog_feed_action(WatchdogFeedInput {
+                at: addr,
+                immediate: false,
+                keep_fed_in_play: false,
+                in_play: true,
+                since_last_feed: None,
+            }),
+            WatchdogFeed::None
+        );
+        // Enabled in 3D/play feeds immediately on first eligible tick and then at interval.
+        assert_eq!(
+            watchdog_feed_action(WatchdogFeedInput {
+                at: addr,
+                immediate: false,
+                keep_fed_in_play: true,
+                in_play: true,
+                since_last_feed: None,
+            }),
+            WatchdogFeed::PlayKeepalive
+        );
+        assert_eq!(
+            watchdog_feed_action(WatchdogFeedInput {
+                at: addr,
+                immediate: false,
+                keep_fed_in_play: true,
+                in_play: true,
+                since_last_feed: Some(PLAY_WATCHDOG_FEED_INTERVAL - Duration::from_millis(1)),
+            }),
+            WatchdogFeed::None
+        );
+        assert_eq!(
+            watchdog_feed_action(WatchdogFeedInput {
+                at: addr,
+                immediate: false,
+                keep_fed_in_play: true,
+                in_play: true,
+                since_last_feed: Some(PLAY_WATCHDOG_FEED_INTERVAL),
+            }),
+            WatchdogFeed::PlayKeepalive
+        );
     }
 }
