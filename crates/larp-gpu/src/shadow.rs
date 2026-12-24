@@ -44,7 +44,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -140,6 +140,34 @@ pub(crate) struct Shadow {
     slab: Option<crate::ownedslab::Placed>,
     /// An owned copy committed directly rather than placed in either slab.
     owned_direct: bool,
+    /// Active holds by live/unsubmitted `HostList`s (`copies_held`) or pending/
+    /// in-flight `OwnedSend`s: an `uploaded_copy` with `list_holds == 0` is
+    /// not in use by any recording or flying submission.
+    list_holds: AtomicUsize,
+}
+
+/// RAII token tracking a live `HostList` or `OwnedSend` hold on a `Shadow`.
+pub(crate) struct HeldShadow(Arc<Shadow>);
+
+impl HeldShadow {
+    pub(crate) fn new(shadow: Arc<Shadow>) -> Self {
+        shadow.list_holds.fetch_add(1, Ordering::Relaxed);
+        Self(shadow)
+    }
+}
+
+impl std::ops::Deref for HeldShadow {
+    type Target = Arc<Shadow>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for HeldShadow {
+    fn drop(&mut self) {
+        self.0.list_holds.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1703,11 +1731,16 @@ pub(crate) fn let_go_idle() {
     let (up_idle_ms, up_idle_frames) = uploaded_idle_limits(aggressive);
     let cap_bytes = uploaded_cap_bytes();
     let live_bytes = UPLOADED_LIVE[1].load(Ordering::Relaxed);
+    let over_cap = live_bytes > cap_bytes;
     let evictable: Vec<((u64, usize), u64, u64, bool)> = {
         let map = buffers();
         map.iter()
             .filter_map(|(&key, e)| {
-                let (used, size) = evictable_uploaded_base(e)?;
+                let (used, size) = if over_cap {
+                    evictable_uploaded_over_cap(e)
+                } else {
+                    evictable_uploaded_base(e)
+                }?;
                 let is_idle = crate::host::long_ago(used, up_idle_ms, up_idle_frames);
                 Some((key, used, size, is_idle))
             })
@@ -1725,11 +1758,15 @@ pub(crate) fn let_go_idle() {
             let Some(e) = map.get_mut(&key) else {
                 continue;
             };
-            let Some((used, size)) = evictable_uploaded_base(e) else {
+            let still_over_cap = UPLOADED_LIVE[1].load(Ordering::Relaxed).saturating_sub(dropped_bytes) > cap_bytes;
+            let Some((used, size)) = (if still_over_cap {
+                evictable_uploaded_over_cap(e)
+            } else {
+                evictable_uploaded_base(e)
+            }) else {
                 continue;
             };
             let still_idle = is_idle && crate::host::long_ago(used, up_idle_ms, up_idle_frames);
-            let still_over_cap = UPLOADED_LIVE[1].load(Ordering::Relaxed).saturating_sub(dropped_bytes) > cap_bytes;
             if (still_idle || still_over_cap)
                 && let Some(s) = e.shadow.take()
             {
@@ -1741,10 +1778,16 @@ pub(crate) fn let_go_idle() {
         dropped
     };
     if !gone_uploaded.is_empty() {
+        use windows::core::Interface;
         let (went, bytes) = (
             gone_uploaded.len(),
             gone_uploaded.iter().map(|s| s.len.next_multiple_of(1 << 16)).sum::<u64>(),
         );
+        let evicted_shadow_ptrs: Vec<usize> = gone_uploaded.iter().map(|s| Arc::as_ptr(s) as usize).collect();
+        let evicted_buffer_raws: Vec<usize> = gone_uploaded.iter().map(|s| s.buffer.as_raw() as usize).collect();
+        crate::descriptor::stage::drop_cleared();
+        crate::descriptor::invalidate_buffer_resources(&evicted_buffer_raws);
+        crate::draw::drop_evicted_picks(&evicted_shadow_ptrs);
         crate::host::trail(|| {
             format!(
                 "sweep: {went} idle/over-cap uploaded buffer copies let go ({} MiB) under LARP_LOW_RAM_HOST",
@@ -1816,8 +1859,23 @@ fn select_uploaded_evictions(
 }
 
 /// Returns `(used_moment, aligned_size)` if a registered `BUFFERS` `Entry` holds
-/// an evictable `Shadow::uploaded_copy` under `LARP_LOW_RAM_HOST=1`.
+/// an evictable `Shadow::uploaded_copy` under `LARP_LOW_RAM_HOST=1` with no
+/// external `Arc` or COM references.
 fn evictable_uploaded_base(e: &Entry) -> Option<(u64, u64)> {
+    let s = evictable_uploaded_unheld(e)?;
+    (Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1)
+        .then(|| (s.used.load(Ordering::Relaxed), s.len.next_multiple_of(1 << 16)))
+}
+
+/// Returns `(used_moment, aligned_size)` for over-cap eviction: allows evicting
+/// an `uploaded_copy` that is not held by any live/unsubmitted `HostList` or
+/// `OwnedSend`, even if `HostHeap::kept` or `stage::Kept` holds a cached ref.
+fn evictable_uploaded_over_cap(e: &Entry) -> Option<(u64, u64)> {
+    let s = evictable_uploaded_unheld(e)?;
+    Some((s.used.load(Ordering::Relaxed), s.len.next_multiple_of(1 << 16)))
+}
+
+fn evictable_uploaded_unheld(e: &Entry) -> Option<&Arc<Shadow>> {
     if e.taken {
         return None;
     }
@@ -1831,9 +1889,8 @@ fn evictable_uploaded_base(e: &Entry) -> Option<(u64, u64)> {
         && !s.pieces
         && !s.taken
         && s.readback.is_none()
-        && Arc::strong_count(s) == 1
-        && crate::host::references(&s.buffer) == 1)
-        .then(|| (s.used.load(Ordering::Relaxed), s.len.next_multiple_of(1 << 16)))
+        && !s.is_list_held())
+        .then_some(s)
 }
 
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
@@ -2191,7 +2248,12 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             owned_direct: false,
+            list_holds: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn is_list_held(&self) -> bool {
+        self.list_holds.load(Ordering::Acquire) > 0
     }
 
     /// The host copy object of a buffer of pieces (`crate::pieces`):
@@ -4007,7 +4069,7 @@ pub(crate) enum Upload {
 /// from `offset` in `upload` to the start of `copy` ahead of the
 /// submission's lists.
 pub(crate) struct OwnedSend {
-    pub(crate) copy: Arc<Shadow>,
+    pub(crate) copy: HeldShadow,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
@@ -4205,7 +4267,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: HeldShadow::new(shadow.clone()), upload, offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 

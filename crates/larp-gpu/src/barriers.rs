@@ -769,7 +769,10 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let need_twin = r.layout[0] == LAYOUT_UNORDERED_ACCESS || r.layout[1] == LAYOUT_UNORDERED_ACCESS;
+        let uav_layout = r.layout[0] == LAYOUT_UNORDERED_ACCESS || r.layout[1] == LAYOUT_UNORDERED_ACCESS;
+        let need_twin = uav_layout
+            && r.layout[0] != LAYOUT_UNDEFINED
+            && crate::resource::uav_bound(resource);
         let Some((copy, twin)) = (!resource.is_null())
             .then(|| {
                 if need_twin {
@@ -808,6 +811,13 @@ impl Read {
                 self.twins.push((true, at, twin, r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((false, at, twin, r.sub));
+            }
+        } else if uav_layout && depth_unordered {
+            let [from, to] = r.layout;
+            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+                crate::resource::note_pending_twin_in(resource, r.sub);
+            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+                crate::resource::clear_pending_twin_in(resource);
             }
         }
         self.textures.push(Texture {

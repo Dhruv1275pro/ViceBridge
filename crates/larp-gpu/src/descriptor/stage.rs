@@ -1820,7 +1820,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // host copy): kept if it holds no host resource but the one the view's
     // own holds.
     let shows = resource.as_ref().map(windows::core::Interface::as_raw);
-    let texture = if buffer || null { None } else { super::host::texture_use(&view) };
+    let texture = if buffer || null { None } else { super::host::texture_use_no_twin(&view) };
     let texture = texture.filter(|t| {
         t.side.twin.is_none()
             && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
@@ -2136,10 +2136,10 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
-/// Sweeps up to `ceil(allocated / 4)` allocated pages of `table` starting at
-/// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
-/// entries into `retired` outside `e.kept` locks while synchronizing
-/// `ranged.remove()` under `e.kept` only when `kept.range.is_some()`.
+/// Sweeps allocated pages of `table` starting at `*cursor` (wrapping around
+/// `0..PAGES`), collecting expired or cleared `Ended::Kept` entries into
+/// `retired` outside `e.kept` locks while synchronizing `ranged.remove()`
+/// under `e.kept` only when `kept.range.is_some()`.
 fn sweep_table_incremental(
     table: &Table,
     ranged: &Mutex<Option<Ranged<u32, u32>>>,
@@ -2149,11 +2149,23 @@ fn sweep_table_incremental(
     idle_frames: u64,
     retired: &mut Vec<Ended>,
 ) -> usize {
+    sweep_table_with_mode(table, ranged, let_go, cursor, Some((now, idle_frames)), retired)
+}
+
+fn sweep_table_with_mode(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    let_go: N,
+    cursor: &AtomicUsize,
+    expire: Option<(u64, u64)>,
+    retired: &mut Vec<Ended>,
+) -> usize {
+    let cleared_only = expire.is_none();
     let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
     if alloc_count == 0 {
         return 0;
     }
-    let budget = if crate::host::low_ram_host() {
+    let budget = if cleared_only || crate::host::low_ram_host() {
         alloc_count
     } else {
         alloc_count.div_ceil(4)
@@ -2171,10 +2183,11 @@ fn sweep_table_incremental(
                 continue;
             }
             let key = e.key.load(Acquire);
-            if key != 0 && (used + idle_frames >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
-                continue;
-            }
             if key != 0 {
+                let Some((now, idle_frames)) = expire else { continue };
+                if used + idle_frames >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err() {
+                    continue;
+                }
                 moved_now();
             }
             // (Busy: a making; looked at again next time.)
@@ -2201,25 +2214,81 @@ fn sweep_table_incremental(
             break;
         }
     }
-    cursor.store(next_cursor, Relaxed);
+    if !cleared_only {
+        cursor.store(next_cursor, Relaxed);
+    }
     swept
 }
 
-/// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
+/// Immediately drops staged `Kept` entries already invalidated by `changed()`
+/// (`key == 0` in tables or `met == true` in `SHARED`), retiring them past
+/// live lists.
+pub(crate) fn drop_cleared() {
+    static DUMMY_CURSOR: AtomicUsize = AtomicUsize::new(0);
+    let mut retired: Vec<Ended> = Vec::new();
+    for (table, ranged, let_go) in [
+        (&TABLE, &RANGED, N::LetGo),
+        (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced),
+    ] {
+        sweep_table_with_mode(table, ranged, let_go, &DUMMY_CURSOR, None, &mut retired);
+    }
+    for shared in &SHARED {
+        let mut gone: Vec<Arc<Kept>> = Vec::new();
+        let mut unindexed: Vec<Arc<Kept>> = Vec::new();
+        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            let met: Vec<u64> = shared
+                .iter()
+                .filter(|(_, view)| view.met.load(Acquire))
+                .map(|(key, _)| *key)
+                .collect();
+            gone.extend(met.iter().filter_map(|key| shared.remove(key)));
+            if gone.iter().any(|view| view.range.is_some())
+                && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            {
+                unindexed.extend(gone.iter().filter(|view| view.range.is_some()).filter_map(|view| ranged.remove(view.key)));
+            }
+            count_n(N::LetGoPlaced, gone.len() as u64);
+        }
+        retired.extend(gone.into_iter().map(Ended::Kept));
+        drop(unindexed);
+    }
+    if !retired.is_empty() {
+        retire_all(retired);
+    }
+}
+
+/// Every [`SWEEP_FRAMES`] frames (or every 2 s under `LARP_LOW_RAM_HOST=1`
+/// during slow frames): lets go of the kept views no list used
 /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
+    static SWEPT_MS: AtomicU64 = AtomicU64::new(0);
     static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
     static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
-    if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+    let low_ram = crate::host::low_ram_host();
+    let now_ms = if low_ram { crate::host::now_ms() } else { 0 };
+    let last_ms = if low_ram { SWEPT_MS.load(Relaxed) } else { 0 };
+    let frame_due = frame >= last + SWEEP_FRAMES;
+    let time_due = low_ram && now_ms >= last_ms + 2_000;
+    if !frame_due && !time_due {
+        return;
+    }
+    if frame_due {
+        if SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        if low_ram {
+            SWEPT_MS.store(now_ms, Relaxed);
+        }
+    } else if SWEPT_MS.compare_exchange(last_ms, now_ms, Relaxed, Relaxed).is_err() {
         return;
     }
     let now = frame + 1;
-    let idle_frames = idle_frames_for(crate::host::low_ram_host(), crate::host::low_ram_pressure_aggressive());
+    let idle_frames = idle_frames_for(low_ram, crate::host::low_ram_pressure_aggressive());
     let mut retired: Vec<Ended> = Vec::new();
     for (table, ranged, let_go, cursor) in [
         (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
@@ -2234,7 +2303,7 @@ pub(crate) fn sweep() {
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + idle_frames < now)
+                .filter(|(_, view)| view.met.load(Acquire) || view.used.load(Relaxed) + idle_frames < now)
                 .map(|(key, _)| *key)
                 .collect();
             gone.extend(idle.iter().filter_map(|key| shared.remove(key)));

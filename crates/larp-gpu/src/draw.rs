@@ -1739,6 +1739,32 @@ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
     forget_heap_at(std::ptr::from_ref(host) as usize);
 }
 
+/// Drops cached heap-pick entries referencing any evicted `Shadow` pointer so
+/// `Picks::spans` does not keep evicted `uploaded_copy` VRAM alive.
+pub(crate) fn drop_evicted_picks(shadow_ptrs: &[usize]) {
+    if shadow_ptrs.is_empty() {
+        return;
+    }
+    let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(heaps) = kept.as_mut() else { return };
+    for picks in heaps.values_mut() {
+        let slots: Vec<u32> = picks
+            .slots
+            .iter()
+            .filter_map(|(&slot, picked)| {
+                picked
+                    .copy
+                    .as_ref()
+                    .is_some_and(|(s, ..)| shadow_ptrs.contains(&(std::sync::Arc::as_ptr(s) as usize)))
+                    .then_some(slot)
+            })
+            .collect();
+        for slot in slots {
+            picks.take(slot);
+        }
+    }
+}
+
 /// [`forget_heap`] by the address `heap_buffers` keys `Picks` by.
 fn forget_heap_at(host_ptr: usize) {
     // Take the entry out under the lock and drop it after: a large view
@@ -7742,8 +7768,14 @@ fn readable(
                     // Unordered access to a depth texture is its colour
                     // twin's, which holds what the texture does from the
                     // title's barrier into that layout on
-                    // (`HostList::twin_in`).
-                    Some(twin) => list.holds_twin(twin),
+                    // (`HostList::twin_in`). If the barrier ran before the
+                    // texture's first UAV bind, sync it lazily now.
+                    Some(twin) => {
+                        if let Some(sub) = crate::resource::bind_uav_and_take_pending_twin_in(*resource as This) {
+                            list.twin_in(copy, twin, sub);
+                        }
+                        list.holds_twin(twin);
+                    }
                     None => CAST_USE.with_borrow_mut(|c| c.wrote(*resource)),
                 }
             }

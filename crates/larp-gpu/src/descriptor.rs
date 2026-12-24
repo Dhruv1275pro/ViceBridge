@@ -309,6 +309,25 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Invalidates cached title-heap slots keeping any of the evicted host
+/// buffer pointers in `raws` so the next bind rebuilds their views cleanly.
+pub(crate) fn invalidate_buffer_resources(raws: &[usize]) {
+    if raws.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live until `Drop` removes them under
+        // `SHADER_HEAPS.write()`.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            host.invalidate_buffer_resources(raws);
+        }
+    }
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
@@ -1187,7 +1206,10 @@ pub(crate) fn make_waiting() {
                 continue;
             };
             let same = match view(handle) {
-                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
+                Some(View::Shader(r, _)) => r == resource,
+                Some(View::Unordered(r, _, _)) => {
+                    r == resource && !crate::resource::depth_and_unordered(r as This)
+                }
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {

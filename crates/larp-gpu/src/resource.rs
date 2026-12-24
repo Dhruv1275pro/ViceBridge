@@ -368,12 +368,12 @@ pub(crate) struct Twin {
     /// The colour texture.
     pub(crate) colour: std::sync::Arc<HostTexture>,
     /// For a depth texture with a stencil plane, `colour` is the twin of
-    /// that plane (8 bits a texel) and this the buffer the two are copied
-    /// through: no colour format shares a family with a depth-stencil
-    /// format, but the host copies between a buffer and one plane.
-    pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// that plane (8 bits a texel) and `through_bytes` is the transient
+    /// scratch buffer size needed to copy between the two (allocated on
+    /// demand from `heaps::Kind::Card` in `HostList::twin_copy`).
+    pub(crate) through_bytes: u64,
     /// Cached copyable footprints for the stencil plane's mips and slices
-    /// in [`Twin::through`], computed once at twin creation.
+    /// in the transient copy buffer, computed once at twin creation.
     pub(crate) through_rows: Box<[windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
@@ -393,11 +393,6 @@ pub(crate) struct Twin {
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(through) = &self.through {
-            // SAFETY: the twin owns this live buffer.
-            let bytes = unsafe { through.GetDesc() }.Width.next_multiple_of(64 << 10);
-            TEXTURE_SOURCE_BYTES[TEX_TWIN].fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
-        }
     }
 }
 
@@ -518,10 +513,10 @@ fn twin_texture(
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
     crate::host::note_texture("depth twin", &texture);
-    // The buffer a stencil plane and its twin are copied through: as big
-    // as the plane's mips and slices laid out for a copy (they follow the
-    // depth plane's in the texture's subresources).
-    let (through, through_rows) = if stencil {
+    // Copyable footprints for a stencil plane and its twin: computed once
+    // here; the scratch buffer itself is allocated transiently per copy
+    // from `heaps::Kind::Card`.
+    let (through_bytes, through_rows) = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
@@ -540,13 +535,9 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
-        let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes) else {
-            TWINS[1].fetch_add(1, Relaxed);
-            return None;
-        };
-        (Some(buffer), rows.into_boxed_slice())
+        (bytes, rows.into_boxed_slice())
     } else {
-        (None, Vec::new().into_boxed_slice())
+        (0, Vec::new().into_boxed_slice())
     };
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
@@ -585,17 +576,12 @@ fn twin_texture(
     } else {
         None
     };
-    if let Some(through) = &through {
-        // SAFETY: the twin owns this live buffer.
-        let bytes = unsafe { through.GetDesc() }.Width.next_multiple_of(64 << 10);
-        TEXTURE_SOURCE_BYTES[TEX_TWIN].fetch_add(bytes, Relaxed);
-    }
     TWINS[0].fetch_add(1, Relaxed);
     let mut colour = HostTexture::own(texture, UNORDERED_ACCESS);
     colour.note_source(TEX_TWIN);
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(colour),
-        through,
+        through_bytes,
         through_rows,
         plane,
         #[cfg(feature = "diagnostics")]
@@ -1355,6 +1341,14 @@ struct Hosted {
     refused: std::sync::atomic::AtomicBool,
     /// The host refused (or does not support) a colour twin: not tried again.
     twin_refused: std::sync::atomic::AtomicBool,
+    /// True once a `View::Unordered` of this texture has been bound in a
+    /// draw/dispatch (or `By::Draw` slot): barriers skip creating twins until
+    /// then.
+    uav_bound: std::sync::atomic::AtomicBool,
+    /// Subresource range of a non-`UNDEFINED` -> `UNORDERED_ACCESS` barrier
+    /// observed while `uav_bound` was false, so the first UAV bind syncs the
+    /// lazily created twin via `twin_in`.
+    pending_twin_in: std::sync::Mutex<Option<[u32; 6]>>,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// Its contents come from the title's events (`crate::texevents`). Its
@@ -1977,14 +1971,6 @@ pub(crate) fn census() -> Census {
                             c.twins[9] += p.bytes;
                         }
                     }
-                    if let Some(through) = &t.through {
-                        // As `crate::hostmem` counts a buffer.
-                        // SAFETY: a plain query of a live resource.
-                        let bytes = unsafe { through.GetDesc() }.Width.next_multiple_of(KIB_64);
-                        all_bytes += bytes;
-                        c.twins[4] += 1;
-                        c.twins[5] += bytes;
-                    }
                     if !colour_asked && !plane_asked {
                         c.twins[10] += 1;
                         c.twins[11] += all_bytes;
@@ -2306,6 +2292,48 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
         return None;
     }
     hosted(this, true)
+}
+
+/// Whether a depth+UAV texture has ever been bound as a UAV (`uav_bound`).
+pub(crate) fn uav_bound(this: This) -> bool {
+    !this.is_null() && resource(this).host.uav_bound.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Records a non-`UNDEFINED` -> `UNORDERED_ACCESS` transition observed before
+/// the texture's first UAV bind so the first bind can issue `twin_in`.
+pub(crate) fn note_pending_twin_in(this: This, sub: [u32; 6]) {
+    if this.is_null() || !depth_and_unordered(this) || uav_bound(this) {
+        return;
+    }
+    let mut pending = resource(this).host.pending_twin_in.lock().unwrap_or_else(|e| e.into_inner());
+    match *pending {
+        None => *pending = Some(sub),
+        Some(prev) if prev != sub => *pending = Some(crate::barriers::WHOLE),
+        Some(_) => {}
+    }
+}
+
+/// Clears any pending pre-bind `twin_in` sync when the texture leaves
+/// `UNORDERED_ACCESS` without ever having been UAV-bound.
+pub(crate) fn clear_pending_twin_in(this: This) {
+    if this.is_null() || !depth_and_unordered(this) || uav_bound(this) {
+        return;
+    }
+    *resource(this).host.pending_twin_in.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Marks `this` as UAV-bound and returns any pending pre-bind `twin_in`
+/// subresource range to sync on the first UAV bind.
+pub(crate) fn bind_uav_and_take_pending_twin_in(this: This) -> Option<[u32; 6]> {
+    if this.is_null() {
+        return None;
+    }
+    let host = &resource(this).host;
+    host.uav_bound.store(true, std::sync::atomic::Ordering::Release);
+    if !depth_and_unordered(this) {
+        return None;
+    }
+    host.pending_twin_in.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// Like [`host_side`], also lazily creating the colour twin for depth
@@ -2741,6 +2769,8 @@ fn new_resource(
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             refused: std::sync::atomic::AtomicBool::new(false),
             twin_refused: std::sync::atomic::AtomicBool::new(false),
+            uav_bound: std::sync::atomic::AtomicBool::new(false),
+            pending_twin_in: std::sync::Mutex::new(None),
             placed: std::sync::atomic::AtomicBool::new(false),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),

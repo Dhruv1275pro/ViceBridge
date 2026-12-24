@@ -93,6 +93,10 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Title slots (`0..count`) currently keeping a buffer resource, so
+    /// over-cap `uploaded_copy` eviction can clear cached COM refs without
+    /// scanning the entire heap.
+    kept_buffers: Mutex<std::collections::HashSet<u32>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -546,6 +550,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept_buffers: Mutex::default(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1268,6 +1273,68 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Invalidates any title slot (`0..self.count`) currently keeping one of
+    /// `raws` (evicted `uploaded_copy` host buffers): clears `made[index]`,
+    /// nulls the descriptor, retires the COM ref, and flags `changed` for
+    /// buffer slots so the next draw/pass rebuilds the view safely.
+    pub(crate) fn invalidate_buffer_resources(&self, raws: &[usize]) {
+        use windows::core::Interface;
+        if self.sampler || raws.is_empty() {
+            return;
+        }
+        let candidates: Vec<u32> = self
+            .kept_buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let mut drop_from_kept = Vec::new();
+        let mut to_invalidate = Vec::new();
+        for index in candidates {
+            if let Some(slot) = self.kept.get(index as usize) {
+                let held = slot.lock().unwrap_or_else(|e| e.into_inner());
+                match held.as_ref() {
+                    Some(res) if raws.contains(&(res.as_raw() as usize)) => {
+                        to_invalidate.push(index);
+                    }
+                    None => drop_from_kept.push(index),
+                    _ => {}
+                }
+            }
+        }
+        for index in to_invalidate {
+            let _stripe = self.made_locks[self.stripes.at(index)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let still_matches = self
+                .kept
+                .get(index as usize)
+                .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.as_raw() as usize))
+                .is_some_and(|raw| raws.contains(&raw));
+            if still_matches {
+                self.unmake(index);
+                drop_from_kept.push(index);
+                if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+                    self.changed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(index);
+                }
+            }
+        }
+        if !drop_from_kept.is_empty() {
+            let mut kb = self.kept_buffers.lock().unwrap_or_else(|e| e.into_inner());
+            for index in drop_from_kept {
+                kb.remove(&index);
+            }
+        }
+    }
+
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
         let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
@@ -1905,7 +1972,12 @@ impl HostHeap {
                     super::stated_late(texture);
                 }
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let defer_depth_uav = !for_draw
+                && matches!(
+                    &view,
+                    View::Unordered(r, _, _) if crate::resource::depth_and_unordered(*r as crate::object::This)
+                );
+            let later = !for_draw && (view.is_buffer() || waiting.is_some() || defer_depth_uav);
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
@@ -1985,8 +2057,15 @@ impl HostHeap {
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
+            let kept_res = kept.flatten();
+            if kept_res.is_some() && view.is_buffer() {
+                self.kept_buffers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(index);
+            }
             if !skip_keep_none {
-                self.keep(index, kept.flatten());
+                self.keep(index, kept_res);
             }
         }
         Some(view)
@@ -3925,26 +4004,41 @@ impl TextureSide {
     }
 }
 
-/// What a use of `view` finds it to be ([`TextureUse`]), asked as a use asks,
-/// if it is a view of a texture: a shader or unordered view of one, or a
-/// view the title placed in a texture's memory. None for a view of a buffer
-/// and of nothing.
-pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
+/// [`texture_use`] without eagerly creating a depth texture's colour twin
+/// during descriptor staging (`stage::make_kept` discards entries with twins
+/// anyway; twins are created on demand at `By::Draw` / `draw.rs`).
+pub(crate) fn texture_use_no_twin(view: &View) -> Option<TextureUse> {
     const BUFFER: u32 = 1;
     let placed = placed_texture(view);
     let shown = placed.as_ref().unwrap_or(view);
-    let texture = match shown {
-        View::Shader(r, _) | View::Unordered(r, ..) => {
-            *r != 0 && crate::resource::buffer_bytes(*r as crate::object::This).is_none()
+    match shown {
+        View::Shader(r, _) => {
+            if *r == 0 || crate::resource::buffer_bytes(*r as crate::object::This).is_some() {
+                return None;
+            }
+            let side = TextureSide::of(shown, placed.is_some());
+            Some(TextureUse { placed, side })
         }
-        View::Placed(false, resource, _) => resource[0] != BUFFER,
-        _ => false,
-    };
-    if !texture {
-        return None;
+        View::Unordered(r, ..) => {
+            let this = *r as crate::object::This;
+            if *r == 0
+                || crate::resource::buffer_bytes(this).is_some()
+                || crate::resource::depth_and_unordered(this)
+            {
+                return None;
+            }
+            let side = TextureSide {
+                copy: crate::resource::host_side(this).map(|(copy, _)| copy),
+                ..TextureSide::default()
+            };
+            Some(TextureUse { placed, side })
+        }
+        View::Placed(false, resource, _) if resource[0] != BUFFER => {
+            let side = TextureSide::of(shown, placed.is_some());
+            Some(TextureUse { placed, side })
+        }
+        _ => None,
     }
-    let side = TextureSide::of(shown, placed.is_some());
-    Some(TextureUse { placed, side })
 }
 
 /// Diagnostics builds: at every use of a
@@ -3962,7 +4056,7 @@ pub(crate) mod texture_check {
     /// `kept`, a staged view's of `view`, against what a use finds now.
     pub(crate) fn compare(view: &View, kept: &TextureUse) {
         drawstat::add(drawstat::TEXTURE_CHECK_COMPARED, 1);
-        let fresh = super::texture_use(view);
+        let fresh = super::texture_use_no_twin(view);
         if fresh.as_ref().is_some_and(|f| f.placed == kept.placed && f.side.same(&kept.side)) {
             return;
         }

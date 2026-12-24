@@ -502,7 +502,7 @@ type SmallList = (
     u64,
     Option<crate::allocators::Lease>,
     ID3D12GraphicsCommandList,
-    Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    Vec<crate::shadow::HeldShadow>,
 );
 static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
 
@@ -515,7 +515,7 @@ static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
 
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
 /// copies it names ([`SMALL_LISTS`]).
-fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
+fn keep_small(number: u64, (lease, list): Small, held: Vec<crate::shadow::HeldShadow>) {
     lease.closed();
     SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
 }
@@ -4147,6 +4147,7 @@ fn record_twin_copy(
     list: &ID3D12GraphicsCommandList,
     depth: &crate::resource::HostTexture,
     twin: &crate::resource::Twin,
+    through: Option<&ID3D12Resource>,
     sub: [u32; 6],
     colour: bool,
 ) {
@@ -4176,7 +4177,7 @@ fn record_twin_copy(
             SubresourceIndex: index,
         },
     };
-    let Some(through) = &twin.through else {
+    let Some(through) = through else {
         // SAFETY: an open list and two live textures of one shape.
         unsafe {
             if whole {
@@ -5299,7 +5300,7 @@ struct Deferred {
     kept_ids: FastSet<usize>,
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
-    copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    copies_held: FastMap<usize, crate::shadow::HeldShadow>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -8663,7 +8664,7 @@ impl Host {
                 .iter()
                 .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
             let mut retired_up: Vec<ID3D12Resource> = Vec::new();
-            let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
+            let mut retired_shadows: Vec<crate::shadow::HeldShadow> =
                 Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
@@ -8720,7 +8721,7 @@ impl Host {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
         self.card_sent(crate::queues::GRAPHICS);
-        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
+        let mut held: Vec<crate::shadow::HeldShadow> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
         for send in owned {
@@ -8798,7 +8799,7 @@ impl Host {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
         self.card_sent(crate::queues::GRAPHICS);
-        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+        let mut held: Vec<crate::shadow::HeldShadow> = Vec::new();
         for send in owned {
             // Until this submission has finished (it is counted started);
             // an arena's piece is kept by its arena until then.
@@ -12845,7 +12846,8 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        if twin.through.is_some() && sub != crate::barriers::WHOLE {
+        let has_through = !twin.through_rows.is_empty();
+        if has_through && sub != crate::barriers::WHOLE {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -12858,8 +12860,25 @@ impl HostList {
             });
             return false;
         }
+        let through = if has_through {
+            let Some(host) = host() else { return false };
+            let Some(buf) = crate::heaps::buffer(
+                &host.device,
+                crate::heaps::Kind::Card,
+                Pool::Textures,
+                twin.through_bytes,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_NONE,
+            )
+            .or_else(|| host.uav_buffer(Pool::Textures, twin.through_bytes)) else {
+                return false;
+            };
+            Some(buf)
+        } else {
+            None
+        };
         self.holds_twin(twin);
-        if slow_gpu_profile_on() && twin.through.is_none() && sub == crate::barriers::WHOLE {
+        if slow_gpu_profile_on() && !has_through && sub == crate::barriers::WHOLE {
             self.note_slow_copy_resource();
         }
         if !colour {
@@ -12868,7 +12887,10 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        record_twin_copy(&self.list, depth, twin, sub, colour);
+        record_twin_copy(&self.list, depth, twin, through.as_ref(), sub, colour);
+        if let Some(through) = through {
+            self.hold(Box::new(through));
+        }
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         true
     }
@@ -13910,7 +13932,7 @@ impl HostList {
             let mut deferred = self.deferred();
             let first = match deferred.copies_held.entry(copy) {
                 std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(shadow.clone());
+                    v.insert(crate::shadow::HeldShadow::new(shadow.clone()));
                     true
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
