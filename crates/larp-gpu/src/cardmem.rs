@@ -248,7 +248,7 @@ pub(crate) fn figures() -> Option<Figures> {
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
-/// streamed texture is asked for, 0 to 2. The title's own band choice is
+/// streamed texture is asked for, 0 to 3. The title's own band choice is
 /// replaced whole by one that takes this many bands off its answer
 /// (`apps/larp` `hooks.rs` `stream_band`); the title then drops the
 /// levels through its own jobs and sets its own views. Textures loaded
@@ -266,9 +266,9 @@ pub fn ask_texture_drop(levels: u32) {
     }
 }
 
-/// The most levels [`ask_texture_drop`] takes: the bands are four, and the
-/// coarsest stays.
-const MOST_TEXTURE_DROP: u32 = 2;
+/// The most levels [`ask_texture_drop`] takes: the bands are four (0..=3),
+/// so dropping 3 levels clamps every streamed texture to band 0 (coarsest).
+const MOST_TEXTURE_DROP: u32 = 3;
 
 /// The levels below the title's choice; read at every band the title
 /// chooses.
@@ -458,5 +458,15 @@ mod tests {
         assert_eq!(effective_used_for(200 * MIB, 900 * MIB, false), 200 * MIB);
         assert_eq!(effective_used_for(200 * MIB, 900 * MIB, true), 900 * MIB);
         assert_eq!(effective_used_for(1200 * MIB, 900 * MIB, true), 1200 * MIB);
+    }
+
+    #[test]
+    fn texture_drop_allows_up_to_three_levels() {
+        let prev = super::texture_drop();
+        super::ask_texture_drop(3);
+        assert_eq!(super::texture_drop(), 3);
+        super::ask_texture_drop(5);
+        assert_eq!(super::texture_drop(), 3);
+        super::ask_texture_drop(prev);
     }
 }

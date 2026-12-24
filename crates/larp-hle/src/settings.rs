@@ -307,12 +307,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             let key = output_size_alias(&text);
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
         }
-        // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
+        // The levels down, 0 to 3 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
+            "3" if s.target == Target::TextureDetail => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
@@ -397,6 +398,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "full" => Some("menu.choice.full"),
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
+        "3 levels down" => Some("menu.choice.3_levels_down"),
         "auto" => Some("menu.choice.auto"),
         _ => None,
     };
@@ -1518,5 +1520,33 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    #[test]
+    fn texture_detail_accepts_three_levels_down() {
+        const VAR: &str = "LARP_TEST_TEXTURE_DETAIL";
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::TextureDetail)
+            .unwrap();
+        assert_eq!(parse(def, "3"), Some(Some(3)));
+        assert_eq!(parse(def, "3 levels down"), Some(Some(3)));
+        assert_eq!(parse(def, "4"), None);
+
+        let s = Setting {
+            env: Some(VAR),
+            ..*def
+        };
+        // SAFETY: only this test reads or writes this variable.
+        unsafe { std::env::set_var(VAR, "3") };
+        assert_eq!(env(&s), Some(("3".to_owned(), 3.0)));
+        // SAFETY: as above.
+        unsafe { std::env::set_var(VAR, "3 levels down") };
+        assert_eq!(env(&s), Some(("3 levels down".to_owned(), 3.0)));
+        // SAFETY: as above.
+        unsafe { std::env::set_var(VAR, "4") };
+        assert_eq!(env(&s), None);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
     }
 }

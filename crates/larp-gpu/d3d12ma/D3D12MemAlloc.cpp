@@ -5825,6 +5825,7 @@ public:
         Allocation** pAllocations);
 
     void Free(Allocation* hAllocation);
+    UINT64 TrimEmptyBlocks();
 
     HRESULT CreateResource(
         UINT64 size,
@@ -8754,6 +8755,32 @@ void BlockVector::Free(Allocation* hAllocation)
     }
 }
 
+UINT64 BlockVector::TrimEmptyBlocks()
+{
+    Vector<NormalBlock*> toDelete(m_hAllocator->GetAllocs());
+    UINT64 freedBytes = 0;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        for (size_t i = m_Blocks.size(); i > m_MinBlockCount;)
+        {
+            --i;
+            NormalBlock* pBlock = m_Blocks[i];
+            if (pBlock->m_pMetadata->IsEmpty())
+            {
+                freedBytes += pBlock->m_pMetadata->GetSize();
+                Remove(pBlock);
+                toDelete.push_back(pBlock);
+            }
+        }
+        m_HasEmptyBlock = false;
+    }
+    for (size_t i = 0; i < toDelete.size(); ++i)
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), toDelete[i]);
+    }
+    return freedBytes;
+}
+
 HRESULT BlockVector::CreateResource(
     UINT64 size,
     UINT64 alignment,
@@ -10162,6 +10189,15 @@ void Pool::CalculateStatistics(DetailedStatistics* pStats)
     D3D12MA_ASSERT(pStats);
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->CalculateStatistics(*pStats);
+}
+
+void Pool::TrimEmptyBlocks()
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    if (BlockVector* vector = m_Pimpl->GetBlockVector())
+    {
+        vector->TrimEmptyBlocks();
+    }
 }
 
 void Pool::SetName(LPCWSTR Name)

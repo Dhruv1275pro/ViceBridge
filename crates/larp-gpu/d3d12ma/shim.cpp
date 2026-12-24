@@ -193,3 +193,20 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *bytes += s.BlockBytes;
     }
 }
+
+// Releases any completely empty heap blocks held by the three custom pools (for low-RAM trimming
+// when D3D12MA's own DXGI budget query overstates available memory).
+extern "C" UINT64 larp_d3d12ma_trim(Heaps* heaps) {
+    UINT64 before = 0;
+    UINT64 after = 0;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        D3D12MA::Statistics s = {};
+        pool->GetStatistics(&s);
+        before += s.BlockBytes;
+        pool->TrimEmptyBlocks();
+        s = {};
+        pool->GetStatistics(&s);
+        after += s.BlockBytes;
+    }
+    return before > after ? (before - after) : 0;
+}

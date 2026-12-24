@@ -1728,10 +1728,10 @@ pub(crate) fn let_go_idle() {
         return;
     }
     let aggressive = crate::host::low_ram_pressure_aggressive();
-    let (up_idle_ms, up_idle_frames) = uploaded_idle_limits(aggressive);
     let cap_bytes = uploaded_cap_bytes();
     let live_bytes = UPLOADED_LIVE[1].load(Ordering::Relaxed);
     let over_cap = live_bytes > cap_bytes;
+    let (up_idle_ms, up_idle_frames) = uploaded_idle_limits(aggressive || over_cap);
     let evictable: Vec<((u64, usize), u64, u64, bool)> = {
         let map = buffers();
         map.iter()
@@ -1823,6 +1823,10 @@ fn uploaded_cap_bytes_from(raw: Option<&str>) -> u64 {
 fn uploaded_cap_bytes() -> u64 {
     static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| uploaded_cap_bytes_from(std::env::var("LARP_UPLOADED_CAP_MB").ok().as_deref()))
+}
+
+pub(crate) fn uploaded_over_cap() -> bool {
+    crate::host::low_ram_host() && UPLOADED_LIVE[1].load(Ordering::Relaxed) > uploaded_cap_bytes()
 }
 
 /// Selects uploaded-copy keys to evict: all idle entries, plus the oldest
@@ -4100,8 +4104,9 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match OWNED_SENDS.try_lock() {
         Ok(mut sends) => {
             if crate::host::low_ram_host() {
-                let idle_ms = if crate::host::low_ram_pressure_aggressive() { 500 } else { 1_500 };
-                sends.staging.trim_with(finished, now, idle_ms, true)
+                let aggressive = crate::host::low_ram_pressure_aggressive();
+                let (idle_ms, keep_bytes) = if aggressive { (500, 8 << 20) } else { (1_500, 16 << 20) };
+                sends.staging.trim_capped(finished, now, idle_ms, true, keep_bytes)
             } else {
                 sends.staging.trim(finished, now)
             }

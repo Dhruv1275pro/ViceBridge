@@ -1259,8 +1259,14 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 
 /// Whether [`Host::sweep`] should run [`sweep`] before a submission starts.
 #[inline]
+fn should_sweep_before_submit_for(behind: bool, now: u64, last_swept: u64, low_ram_host: bool) -> bool {
+    let settle_ms = if low_ram_host { LOW_RAM_SWEEP_SETTLE_MS } else { SWEEP_SETTLE_MS };
+    !behind || now > last_swept + settle_ms
+}
+
+#[inline]
 fn should_sweep_before_submit(behind: bool, now: u64, last_swept: u64) -> bool {
-    !behind || now > last_swept + SWEEP_SETTLE_MS
+    should_sweep_before_submit_for(behind, now, last_swept, low_ram_host())
 }
 
 /// Whether a `LARP_LOW_RAM_HOST=1` host is currently under acute memory pressure
@@ -1271,16 +1277,23 @@ pub(crate) fn low_ram_pressure_aggressive() -> bool {
             || crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target()))
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory).
+/// Once a second (or every 500 ms under `LARP_LOW_RAM_HOST=1` pressure), before
+/// a submission starts: lets go of what nothing names any more (copies of windows
+/// of title memory) and trims idle staging/heap memory.
 fn sweep() {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
     crate::descriptor::stage::sweep();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
+    let aggressive = low_ram_pressure_aggressive();
+    let interval_ms = if low_ram_host() && (aggressive || crate::shadow::uploaded_over_cap()) {
+        500
+    } else {
+        1_000
+    };
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    if now < last + interval_ms
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -1290,12 +1303,14 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
     let finished = finished();
-    let aggressive = low_ram_pressure_aggressive();
     trim_spare(now, aggressive);
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::texevents::trim_uploads(now);
+    crate::pieces::trim_uploads(now);
     crate::heaps::trim_idle(finished, now, aggressive);
     crate::ownedslab::trim_idle(now, aggressive);
+    crate::texheap::trim_idle(aggressive);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -6536,6 +6551,7 @@ impl ReadSettle {
 /// frame, 15 ms a frame of waiting. A longer time keeps idle host objects
 /// (copies of windows) that long before they are let go.
 const SWEEP_SETTLE_MS: u64 = 5000;
+const LOW_RAM_SWEEP_SETTLE_MS: u64 = 500;
 
 /// What the flights in the air may write ([`Line`]'s `written` and
 /// `by_copy`) as they were last changed, written under the line's lock
@@ -17712,10 +17728,13 @@ mod execute_own_retirement_tests {
         assert_eq!(chained, vec![0x1000, 0x2000, 0x3000]);
 
         // Present-only or drained frames (`behind == false`) always sweep;
-        // frames behind active flights sweep only after `SWEEP_SETTLE_MS`.
-        assert!(should_sweep_before_submit(false, 100, 100));
-        assert!(!should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS, 100));
-        assert!(should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS + 1, 100));
+        // frames behind active flights sweep only after `SWEEP_SETTLE_MS`
+        // (or `LOW_RAM_SWEEP_SETTLE_MS` under `LARP_LOW_RAM_HOST=1`).
+        assert!(should_sweep_before_submit_for(false, 100, 100, false));
+        assert!(!should_sweep_before_submit_for(true, 100 + SWEEP_SETTLE_MS, 100, false));
+        assert!(should_sweep_before_submit_for(true, 100 + SWEEP_SETTLE_MS + 1, 100, false));
+        assert!(!should_sweep_before_submit_for(true, 100 + LOW_RAM_SWEEP_SETTLE_MS, 100, true));
+        assert!(should_sweep_before_submit_for(true, 100 + LOW_RAM_SWEEP_SETTLE_MS + 1, 100, true));
     }
 
     #[test]

@@ -69,8 +69,8 @@ const LOW_RAM_CARD_HEAP: u64 = 32 << 20;
 const LOW_RAM_CARD_MOST: u64 = 32 << 20;
 /// Idle grace windows before releasing empty heaps under `LARP_LOW_RAM_HOST=1`
 /// (once all submissions active at the time the heap emptied have finished).
-const LOW_RAM_PC_IDLE_MS: u64 = 1_000;
-const LOW_RAM_PC_AGGRESSIVE_IDLE_MS: u64 = 250;
+const LOW_RAM_PC_IDLE_MS: u64 = 500;
+const LOW_RAM_PC_AGGRESSIVE_IDLE_MS: u64 = 0;
 const LOW_RAM_CARD_IDLE_MS: u64 = 2_000;
 const LOW_RAM_CARD_AGGRESSIVE_IDLE_MS: u64 = 500;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).

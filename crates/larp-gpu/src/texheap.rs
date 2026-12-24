@@ -59,6 +59,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_trim(heaps: *mut c_void) -> u64;
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -66,15 +67,16 @@ unsafe extern "C" {
 /// Default D3D12 Memory Allocator heap block size.
 pub(crate) const BLOCK: u64 = 64 << 20;
 
-/// Heap block size for the current host: 16 MiB under `LARP_LOW_RAM_HOST=1`,
-/// 32 MiB on low-RAM Wine hosts (`<= 10 GiB`), and [`BLOCK`] (64 MiB) otherwise.
+/// Heap block size for the current host: 8 MiB under `LARP_LOW_RAM_HOST=1`
+/// (halving per-block fragmentation and empty-block retention), 32 MiB on
+/// low-RAM Wine hosts (`<= 10 GiB`), and [`BLOCK`] (64 MiB) otherwise.
 pub(crate) fn block_bytes() -> u64 {
     block_bytes_for(crate::host::is_low_ram_wine(), crate::host::low_ram_host())
 }
 
 fn block_bytes_for(low_ram_wine: bool, low_ram_host: bool) -> u64 {
     if low_ram_host {
-        16 << 20
+        8 << 20
     } else if low_ram_wine {
         32 << 20
     } else {
@@ -206,4 +208,36 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+/// Releases any completely empty placed-texture pool blocks under
+/// `LARP_LOW_RAM_HOST=1` when memory is tight.
+pub(crate) fn trim_idle(aggressive: bool) {
+    if !crate::host::low_ram_host() || !aggressive {
+        return;
+    }
+    let Some(allocator) = ALLOCATOR.get().and_then(|a| a.as_ref()) else {
+        return;
+    };
+    // SAFETY: the allocator is live for the run and internally synchronized.
+    let freed = unsafe { larp_d3d12ma_trim(allocator.0) };
+    if freed != 0 {
+        tracing::debug!(
+            mb = freed >> 20,
+            "LARP_LOW_RAM_HOST: trimmed empty placed-texture pool blocks"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK, block_bytes_for};
+
+    #[test]
+    fn block_bytes_shrinks_for_low_ram_host() {
+        assert_eq!(block_bytes_for(false, false), BLOCK);
+        assert_eq!(block_bytes_for(true, false), 32 << 20);
+        assert_eq!(block_bytes_for(false, true), 8 << 20);
+        assert_eq!(block_bytes_for(true, true), 8 << 20);
+    }
 }

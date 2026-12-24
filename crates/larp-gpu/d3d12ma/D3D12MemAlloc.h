@@ -1019,6 +1019,9 @@ public:
     */
     void CalculateStatistics(DetailedStatistics* pStats);
 
+    /** \brief Releases any completely empty memory blocks held by this pool beyond `MinBlockCount`. */
+    void TrimEmptyBlocks();
+
     /** \brief Associates a name with the pool. This name is for use in debug diagnostics and tools.
 
     Internal copy of the string is made, so the memory pointed by the argument can be

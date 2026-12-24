@@ -105,10 +105,21 @@ const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
 const BOUND: u64 = 256 << 20;
+const LOW_RAM_BOUND: u64 = 64 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
+const LOW_RAM_ARENA: u64 = 8 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+const LOW_RAM_OWN_UPLOAD: u64 = 4 << 20;
+
+fn arena_shape(low_ram_host: bool) -> (u64, u64, u64) {
+    if low_ram_host {
+        (LOW_RAM_ARENA, LOW_RAM_OWN_UPLOAD, LOW_RAM_BOUND)
+    } else {
+        (ARENA, OWN_UPLOAD, BOUND)
+    }
+}
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 /// The host's shader-read state for textures.
@@ -894,10 +905,11 @@ fn read_late(late: &Late, by_drain: bool) {
         return;
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
+    let (_, _, bound) = arena_shape(crate::host::low_ram_host());
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= bound,
             |q, cut| {
                 if !by_drain {
                     q.bytes += f.total;
@@ -985,6 +997,7 @@ struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
     used: u64,
+    last_used_ms: u64,
 }
 
 #[derive(Default)]
@@ -1027,15 +1040,21 @@ type Cut = (ID3D12Resource, u64, *mut u8);
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
     let host = crate::host::host()?;
+    let (arena_bytes, _, _) = arena_shape(crate::host::low_ram_host());
     Some(match want {
         Want::Own(len) => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
             Made::Own(buffer, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, arena_bytes)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            Made::Arena(Arena {
+                buffer,
+                data,
+                used: 0,
+                last_used_ms: crate::host::now_ms(),
+            })
         }
     })
 }
@@ -1048,14 +1067,15 @@ impl Queue {
     /// (the made arena, or the one it replaced) is handed back, to be let go
     /// after the lock.
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
+        let (arena_bytes, own_upload, _) = arena_shape(crate::host::low_ram_host());
+        if len > own_upload {
             return match made {
                 Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
                 _ => Err(Want::Own(len)),
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > arena_bytes) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
                 _ => return Err(Want::Arena),
@@ -1066,7 +1086,8 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        a.last_used_ms = crate::host::now_ms();
+        // SAFETY: inside the arena's mapping (`arena_bytes` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
@@ -1110,6 +1131,29 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+
+/// Releases the idle upload arena under `LARP_LOW_RAM_HOST=1` when no uploads
+/// are waiting. Already-cut `Late` entries keep their own cloned buffer refs.
+pub(crate) fn trim_uploads(now_ms: u64) {
+    if !crate::host::low_ram_host() {
+        return;
+    }
+    let idle_ms = if crate::host::low_ram_pressure_aggressive() { 500 } else { 1_500 };
+    let released = match QUEUE.try_lock() {
+        Ok(mut g) => g.as_mut().and_then(|q| {
+            let expired = q.uploads.is_empty()
+                && q.arena
+                    .as_ref()
+                    .is_some_and(|a| now_ms.saturating_sub(a.last_used_ms) >= idle_ms);
+            expired.then(|| q.arena.take()).flatten()
+        }),
+        Err(_) => return,
+    };
+    if released.is_some() {
+        drop(released);
+        tracing::debug!("texture events: released idle upload arena");
+    }
+}
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4906,5 +4950,16 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ARENA, BOUND, LOW_RAM_ARENA, LOW_RAM_BOUND, LOW_RAM_OWN_UPLOAD, OWN_UPLOAD, arena_shape};
+
+    #[test]
+    fn arena_shape_shrinks_under_low_ram_host() {
+        assert_eq!(arena_shape(false), (ARENA, OWN_UPLOAD, BOUND));
+        assert_eq!(arena_shape(true), (LOW_RAM_ARENA, LOW_RAM_OWN_UPLOAD, LOW_RAM_BOUND));
     }
 }

@@ -31,9 +31,18 @@ use crate::host::host;
 
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
+const LOW_RAM_ARENA: u64 = 8 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+
+fn arena_shape(low_ram_host: bool) -> (u64, u64) {
+    if low_ram_host {
+        (LOW_RAM_ARENA, ARENA_PIECE_MOST)
+    } else {
+        (ARENA, ARENA_PIECE_MOST)
+    }
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -51,6 +60,7 @@ pub(crate) struct Piece {
 struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
+    size: u64,
     /// Bytes cut since it was last (re)started.
     used: u64,
     usage: Usage,
@@ -110,9 +120,10 @@ impl Staging {
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
+        let (arena_bytes, piece_most) = arena_shape(crate::host::low_ram_host());
         let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
+        let want = |own| Want { len, own, arena_bytes, name, made };
+        if len > piece_most {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
@@ -146,10 +157,17 @@ impl Staging {
             }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
-        if len > ARENA_PIECE_MOST {
+        let (_, piece_most) = arena_shape(crate::host::low_ram_host());
+        if len > piece_most {
             return Err(made);
         }
-        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let arena = Some(Arena {
+            buffer: made.buffer,
+            data: made.data,
+            size: made.len,
+            used: 0,
+            usage: Usage::default(),
+        });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
             self.arenas.push(arena);
@@ -178,7 +196,10 @@ impl Staging {
     }
 
     fn has_room(&self, piece: u64) -> bool {
-        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
+        self.current.is_some_and(|i| {
+            let a = self.arenas[i].as_ref().unwrap();
+            a.used + piece <= a.size
+        })
     }
 
     /// A piece of `piece` bytes (on 16) from the current arena, which has
@@ -212,14 +233,17 @@ impl Staging {
         self.trim_with(finished, now, IDLE_MS, false)
     }
 
-    /// Variant of [`Staging::trim`] with a custom `idle_ms` and optional eviction
-    /// of `self.current` once reusable and expired (for `LARP_LOW_RAM_HOST=1`).
-    pub(crate) fn trim_with(
+    /// Variant of [`Staging::trim`] with a custom `idle_ms`, optional eviction
+    /// of `self.current` once reusable and expired, and an optional ceiling
+    /// `max_retained_bytes` on idle/reusable retained arenas (releasing excess
+    /// reusable arenas immediately once GPU work finishes).
+    pub(crate) fn trim_capped(
         &mut self,
         finished: u64,
         now: u64,
         idle_ms: u64,
         trim_current: bool,
+        max_retained_bytes: u64,
     ) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
@@ -233,8 +257,82 @@ impl Staging {
                 released.push(slot.take().unwrap().buffer);
             }
         }
+        if max_retained_bytes < u64::MAX {
+            let summary: Vec<(bool, bool, u64)> = self
+                .arenas
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| {
+                    let a = slot.as_ref()?;
+                    Some((Some(i) == self.current, a.usage.reusable(finished), a.size))
+                })
+                .collect();
+            let slots_index: Vec<usize> = self
+                .arenas
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| slot.as_ref().map(|_| i))
+                .collect();
+            for summary_idx in excess_reusable_indices(&summary, trim_current, max_retained_bytes) {
+                let i = slots_index[summary_idx];
+                if Some(i) == self.current {
+                    self.current = None;
+                }
+                if let Some(a) = self.arenas[i].take() {
+                    released.push(a.buffer);
+                }
+            }
+        }
         released
     }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn trim_with(
+        &mut self,
+        finished: u64,
+        now: u64,
+        idle_ms: u64,
+        trim_current: bool,
+    ) -> Vec<ID3D12Resource> {
+        self.trim_capped(finished, now, idle_ms, trim_current, u64::MAX)
+    }
+}
+
+/// Selects indices of reusable arenas to release immediately so total retained
+/// reusable bytes stay at or below `max_retained_bytes`, preferring non-current
+/// arenas before `current` (if `trim_current` is true).
+fn excess_reusable_indices(
+    slots: &[(bool, bool, u64)],
+    trim_current: bool,
+    max_retained_bytes: u64,
+) -> Vec<usize> {
+    if max_retained_bytes == u64::MAX {
+        return Vec::new();
+    }
+    let mut reusable_bytes: u64 = slots
+        .iter()
+        .filter(|(_, reusable, _)| *reusable)
+        .map(|(_, _, size)| *size)
+        .sum();
+    if reusable_bytes <= max_retained_bytes {
+        return Vec::new();
+    }
+    let mut evict = Vec::new();
+    for pass in [false, true] {
+        if pass && !trim_current {
+            break;
+        }
+        for (i, &(is_current, reusable, size)) in slots.iter().enumerate() {
+            if reusable_bytes <= max_retained_bytes {
+                break;
+            }
+            if is_current == pass && reusable {
+                reusable_bytes = reusable_bytes.saturating_sub(size);
+                evict.push(i);
+            }
+        }
+    }
+    evict
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
@@ -242,6 +340,7 @@ impl Staging {
 pub(crate) struct Want {
     len: u64,
     own: bool,
+    arena_bytes: u64,
     name: &'static str,
     made: fn(bool, u64),
 }
@@ -251,7 +350,7 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
+        let bytes = if self.own { self.len } else { self.arena_bytes };
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;
@@ -294,10 +393,35 @@ mod tests {
     }
 
     #[test]
+    fn arena_shape_shrinks_under_low_ram_host() {
+        assert_eq!(arena_shape(false), (ARENA, ARENA_PIECE_MOST));
+        assert_eq!(arena_shape(true), (LOW_RAM_ARENA, ARENA_PIECE_MOST));
+    }
+
+    #[test]
+    fn excess_reusable_indices_prefers_spares_before_current() {
+        const MIB: u64 = 1 << 20;
+        // 3 reusable arenas of 8 MiB (index 1 is current), cap = 8 MiB -> releases spares 0 and 2, keeps current 1.
+        let slots = [(false, true, 8 * MIB), (true, true, 8 * MIB), (false, true, 8 * MIB)];
+        assert_eq!(excess_reusable_indices(&slots, true, 8 * MIB), vec![0, 2]);
+        // Cap = 0 -> releases spares first, then current when trim_current is true.
+        assert_eq!(excess_reusable_indices(&slots, true, 0), vec![0, 2, 1]);
+        // When trim_current is false, current is preserved even if over cap.
+        assert_eq!(excess_reusable_indices(&slots, false, 0), vec![0, 2]);
+        // Non-reusable (in-flight) arenas are ignored.
+        let busy = [(false, false, 8 * MIB), (true, true, 8 * MIB)];
+        assert!(excess_reusable_indices(&busy, true, 8 * MIB).is_empty());
+    }
+
+    #[test]
     #[ignore = "requires D3D12 upload buffers"]
     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
         let mut staging = Staging::new("test upload", |_, _| {});
-        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let make = || {
+            Want { len: ARENA_PIECE_MOST, own: false, arena_bytes: ARENA, name: "test upload", made: |_, _| {} }
+                .make()
+                .unwrap()
+        };
         let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         for _ in 1..ARENA / ARENA_PIECE_MOST {
             let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();

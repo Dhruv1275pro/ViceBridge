@@ -284,6 +284,7 @@ struct Upload {
     buffer: ID3D12Resource,
     data: *mut u8,
     used: u64,
+    last_used_ms: u64,
 }
 
 /// Objects removed from `State` during [`State::settle`] to be dropped
@@ -590,13 +591,15 @@ impl State {
     /// used any more (the made buffer, or the one it replaced) is handed
     /// back, to be let go after the lock.
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
+        let low_ram = crate::host::is_low_ram_wine() || crate::host::low_ram_host();
+        let own_limit = if low_ram { 4 << 20 } else { OWN_UPLOAD };
+        if len > own_limit {
             return match made {
                 Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
                 _ => Err(Want::Own(len)),
             };
         }
-        let (upload_bytes, _) = upload_shape(crate::host::is_low_ram_wine());
+        let (upload_bytes, _) = upload_shape(low_ram);
         let len16 = len.next_multiple_of(16);
         let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > upload_bytes) {
             match made {
@@ -609,6 +612,7 @@ impl State {
         let a = self.upload.as_mut().ok_or(Want::Upload)?;
         let at = a.used;
         a.used += len16;
+        a.last_used_ms = crate::host::now_ms();
         // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
@@ -641,12 +645,40 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (upload_bytes, _) = upload_shape(crate::host::is_low_ram_wine());
+            let (upload_bytes, _) = upload_shape(crate::host::is_low_ram_wine() || crate::host::low_ram_host());
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, upload_bytes)?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
-            Made::Upload(Upload { buffer, data, used: 0 })
+            Made::Upload(Upload {
+                buffer,
+                data,
+                used: 0,
+                last_used_ms: crate::host::now_ms(),
+            })
         }
     })
+}
+
+/// Releases the idle upload buffer under `LARP_LOW_RAM_HOST=1` when no
+/// copies are waiting.
+pub(crate) fn trim_uploads(now_ms: u64) {
+    if !crate::host::low_ram_host() {
+        return;
+    }
+    let idle_ms = if crate::host::low_ram_pressure_aggressive() { 500 } else { 1_500 };
+    let released = match STATE.try_lock() {
+        Ok(mut g) => g.as_mut().and_then(|s| {
+            let expired = s.copies.is_empty()
+                && s.upload
+                    .as_ref()
+                    .is_some_and(|u| now_ms.saturating_sub(u.last_used_ms) >= idle_ms);
+            expired.then(|| s.upload.take()).flatten()
+        }),
+        Err(_) => return,
+    };
+    if released.is_some() {
+        drop(released);
+        tracing::debug!("pieces: released idle upload buffer");
+    }
 }
 
 /// `len` bytes of upload memory: the buffer, the offset in it, where the
@@ -878,7 +910,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
-    let (_, most_bytes) = upload_shape(crate::host::is_low_ram_wine());
+    let (_, most_bytes) = upload_shape(crate::host::is_low_ram_wine() || crate::host::low_ram_host());
     let mut g = state();
     let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > most_bytes);
     if busy(&g) {
