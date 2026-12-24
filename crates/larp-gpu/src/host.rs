@@ -5774,7 +5774,7 @@ fn line_congested(lists: usize, flights: usize, max_lists: usize, max_flights: u
     lists >= max_lists || (max_flights != usize::MAX && flights >= max_flights)
 }
 
-fn wait_if_late_congested(congested: bool, max_lists: usize, max_flights: usize) {
+pub(crate) fn wait_if_late_congested(congested: bool, max_lists: usize, max_flights: usize) {
     if congested {
         // Until there are fewer, not until there are none.
         relay_wait(WHY_MOST, |line| !line.congested(max_lists, max_flights));
@@ -7261,6 +7261,11 @@ fn join_copy_ranges(
         }
     }
     *ranges = out;
+}
+
+/// Whether anything is in the air.
+pub(crate) fn flying_now() -> bool {
+    flying()
 }
 
 /// Whether anything is in the air.
@@ -11241,9 +11246,25 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        if let Some((max_lists, max_flights)) = self.execute_late_unwaited(lists, order, queue, after) {
+            wait_if_late_congested(true, max_lists, max_flights);
+        }
+    }
+
+    /// Submits `lists` as a late flight without blocking the caller on line
+    /// congestion; returns `Some((max_lists, max_flights))` when congested so
+    /// queue-draining callers can release queue locks and `RELEASING` before
+    /// calling [`wait_if_late_congested`].
+    pub(crate) fn execute_late_unwaited(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+    ) -> Option<(usize, usize)> {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
-            return;
+            return None;
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
@@ -11255,7 +11276,7 @@ impl Host {
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
-            return;
+            return None;
         };
         let (max_lists, max_flights) = late_limits(is_low_ram_wine());
         let most = {
@@ -11302,14 +11323,18 @@ impl Host {
             }
             line.congested(max_lists, max_flights)
         };
+        // Drop `self.submitted` before waiting on `LINE_LANDED` so Present /
+        // settle and other queues are never blocked behind a congested line.
+        drop(submitted);
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
-        wait_if_late_congested(most, max_lists, max_flights);
-        // (The lists of landed flights are reset by the lander, which each
-        // landing wakes: not here, on the thread the frame waits for, nor
-        // on the relay, whose landings every settle waits for.)
-        drop(submitted);
+        if most {
+            Some((max_lists, max_flights))
+        } else {
+            LINE_MOVED.notify_one();
+            None
+        }
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -11388,10 +11413,10 @@ impl Host {
             }));
             low_ram_wine && line.congested(max_lists, max_flights)
         };
+        drop(submitted);
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         wait_if_late_congested(most, max_lists, max_flights);
-        drop(submitted);
         number
     }
 

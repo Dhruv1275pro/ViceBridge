@@ -1731,12 +1731,21 @@ pub(crate) fn let_go_idle() {
     let cap_bytes = uploaded_cap_bytes();
     let live_bytes = UPLOADED_LIVE[1].load(Ordering::Relaxed);
     let over_cap = live_bytes > cap_bytes;
+    // `evictable_uploaded_over_cap` immediately calls `invalidate_buffer_resources`,
+    // which overwrites live `SHADER_VISIBLE` `HostHeap` slots with null views.
+    // Never do that while GPU flights or queued submissions (`WAITING`) can still
+    // reference those descriptor slots; fall back to unreferenced `base` eviction.
+    let can_evict_referenced = allow_over_cap_descriptor_eviction(
+        crate::host::flying_now(),
+        crate::queue::has_waiting(),
+    );
+    let evict_over_cap = over_cap && can_evict_referenced;
     let (up_idle_ms, up_idle_frames) = uploaded_idle_limits(aggressive || over_cap);
     let evictable: Vec<((u64, usize), u64, u64, bool)> = {
         let map = buffers();
         map.iter()
             .filter_map(|(&key, e)| {
-                let (used, size) = if over_cap {
+                let (used, size) = if evict_over_cap {
                     evictable_uploaded_over_cap(e)
                 } else {
                     evictable_uploaded_base(e)
@@ -1759,7 +1768,7 @@ pub(crate) fn let_go_idle() {
                 continue;
             };
             let still_over_cap = UPLOADED_LIVE[1].load(Ordering::Relaxed).saturating_sub(dropped_bytes) > cap_bytes;
-            let Some((used, size)) = (if still_over_cap {
+            let Some((used, size)) = (if still_over_cap && can_evict_referenced {
                 evictable_uploaded_over_cap(e)
             } else {
                 evictable_uploaded_base(e)
@@ -1767,7 +1776,7 @@ pub(crate) fn let_go_idle() {
                 continue;
             };
             let still_idle = is_idle && crate::host::long_ago(used, up_idle_ms, up_idle_frames);
-            if (still_idle || still_over_cap)
+            if (still_idle || (still_over_cap && can_evict_referenced))
                 && let Some(s) = e.shadow.take()
             {
                 crate::descriptor::stage::changed(key.0, e.end);
@@ -1802,6 +1811,10 @@ pub(crate) fn let_go_idle() {
 }
 
 const DEFAULT_UPLOADED_CAP_BYTES: u64 = 96 << 20;
+
+fn allow_over_cap_descriptor_eviction(flying: bool, queue_waiting: bool) -> bool {
+    !flying && !queue_waiting
+}
 
 fn uploaded_idle_limits(aggressive: bool) -> (u64, u64) {
     if aggressive { (500, 3) } else { (5_000, 16) }
@@ -5531,6 +5544,15 @@ mod grid_start_tests {
         assert_eq!(idle_eviction_limits(false, true, 10_000), (10_000, 2_000, 4));
         assert_eq!(idle_eviction_limits(true, false, 10_000), (3_000, 1_500, 3));
         assert_eq!(idle_eviction_limits(true, true, 10_000), (1_000, 500, 2));
+    }
+
+    #[test]
+    fn over_cap_descriptor_eviction_requires_idle_gpu_and_queues() {
+        use super::allow_over_cap_descriptor_eviction;
+        assert!(allow_over_cap_descriptor_eviction(false, false));
+        assert!(!allow_over_cap_descriptor_eviction(true, false));
+        assert!(!allow_over_cap_descriptor_eviction(false, true));
+        assert!(!allow_over_cap_descriptor_eviction(true, true));
     }
 
     #[test]

@@ -118,6 +118,11 @@ enum Held {
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// Whether any title queue currently holds un-submitted work behind a wait.
+pub(crate) fn has_waiting() -> bool {
+    !lock(&WAITING).is_empty()
+}
+
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
 /// taking a submission off its front until the submission is sent, so a
@@ -379,14 +384,47 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(all: bool) {
-    drain_held_with(all, emit_pix_op);
+fn drain_held(all: bool) -> Option<(usize, usize)> {
+    drain_held_with(all, emit_pix_op)
 }
 
-fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
+fn drain_held_with(all: bool, on_pix: impl FnMut(&Queue, PixOp)) -> Option<(usize, usize)> {
+    drain_held_inner(all, on_pix, |lists, order, kind, after| {
+        if crate::host::late()
+            && let Some(host) = crate::host::host()
+        {
+            host.execute_late_unwaited(lists, order, crate::queues::for_kind(kind), after)
+        } else {
+            let _ = after;
+            let ran = {
+                let runs: Vec<&crate::host::HostList> =
+                    order.iter().map(|&i| lists[i].host()).collect();
+                match crate::host::host() {
+                    Some(host) => {
+                        host.execute(&runs);
+                        true
+                    }
+                    None => false,
+                }
+            };
+            // They have run: their host lists are used again.
+            if ran {
+                crate::list::recycle(lists, &order);
+            }
+            None
+        }
+    })
+}
+
+fn drain_held_inner(
+    all: bool,
+    mut on_pix: impl FnMut(&Queue, PixOp),
+    mut submit_late: impl FnMut(Vec<crate::list::Detached>, Vec<usize>, u32, [u64; 2]) -> Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
+    let mut congested = None;
     loop {
         at_value = false;
         let queues = lock(&WAITING).clone();
@@ -465,32 +503,9 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
                         }
-                        if crate::host::late()
-                            && let Some(host) = crate::host::host()
-                        {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            // SAFETY: a live queue, as above.
-                            let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
-                        } else {
-                            let _ = after;
-                            let ran = {
-                                let runs: Vec<&crate::host::HostList> =
-                                    order.iter().map(|&i| lists[i].host()).collect();
-                                match crate::host::host() {
-                                    Some(host) => {
-                                        host.execute(&runs);
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            };
-                            // They have run: their host lists are used again.
-                            if ran {
-                                crate::list::recycle(lists, &order);
-                            }
-                        }
+                        // SAFETY: a live queue, as above.
+                        let kind = unsafe { (*(q as *const Queue)).kind };
+                        congested = submit_late(lists, order, kind, after);
                         if all {
                             #[cfg(feature = "diagnostics")]
                             crate::copystat::add(crate::copystat::C::Forced, 1);
@@ -500,6 +515,10 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                     "queues: a queue still held a submission at a present; its fence was not reached"
                                 );
                             }
+                        }
+                        if congested.is_some() {
+                            moved = true;
+                            break;
                         }
                     }
                     // Behind what was sent to the card and not waited
@@ -520,12 +539,16 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
             if held.is_empty() {
                 lock(&WAITING).retain(|&w| w != q);
             }
+            if congested.is_some() {
+                break;
+            }
         }
-        if !moved {
+        if congested.is_some() || !moved {
             break;
         }
     }
     stands_at_value(at_value);
+    congested
 }
 
 /// Runs what waiting queues hold as far as their fences have been reached
@@ -555,8 +578,24 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all);
+        let congested = drain_held(all);
         drop(guard);
+        if let Some((max_lists, max_flights)) = congested {
+            // Wait outside `queue.held` and `RELEASING` so fence signals,
+            // Present, and stall reporting never deadlock on this wait.
+            crate::host::wait_if_late_congested(true, max_lists, max_flights);
+            guard = if opt && !all && !matches!(by, Releaser::Fence | Releaser::Present) {
+                RECHECK.store(true, Ordering::SeqCst);
+                match RELEASING.try_lock() {
+                    Ok(g) => g,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => break,
+                }
+            } else {
+                releasing(by)
+            };
+            continue;
+        }
         if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
             break;
         }
@@ -576,12 +615,20 @@ fn release_held_at_present(late: bool) {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    let guard = releasing(Releaser::Present);
+    let mut guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
     if late {
-        drain_held(false);
+        while let Some((max_lists, max_flights)) = drain_held(false) {
+            drop(guard);
+            crate::host::wait_if_late_congested(true, max_lists, max_flights);
+            guard = releasing(Releaser::Present);
+        }
     }
-    drain_held(true);
+    while let Some((max_lists, max_flights)) = drain_held(true) {
+        drop(guard);
+        crate::host::wait_if_late_congested(true, max_lists, max_flights);
+        guard = releasing(Releaser::Present);
+    }
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
@@ -1917,6 +1964,85 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
         assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn drain_held_stops_and_unlocks_queue_when_late_line_is_congested() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let make_queue = || -> This {
+            let desc = QueueDesc {
+                kind: 2,
+                priority: 0,
+                flags: 0,
+                nodes: 0,
+            };
+            let mut q: This = std::ptr::null();
+            assert_eq!(
+                create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
+                S_OK
+            );
+            q
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+
+        let (q, done) = (make_queue(), make_fence(0));
+        {
+            let mut held = lock(&queue(q).held);
+            held.push(Held::Run(Vec::new(), Vec::new(), [0; 2]));
+        }
+        assert_eq!(signal(q, done, 1), S_OK);
+        {
+            let mut waiting = lock(&WAITING);
+            if !waiting.contains(&(q as usize)) {
+                waiting.push(q as usize);
+            }
+        }
+
+        let congested = {
+            let _guard = releasing(Releaser::Queue);
+            assert!(has_waiting());
+            drain_held_inner(false, |_, _| {}, |_, _, kind, _| {
+                assert_eq!(kind, 2);
+                Some((48, 4))
+            })
+        };
+        assert_eq!(congested, Some((48, 4)));
+        assert!(
+            queue(q).held.try_lock().is_ok(),
+            "queue.held must be unlocked before waiting for late-line congestion"
+        );
+        assert_eq!(
+            crate::fence::value(done),
+            0,
+            "items behind a congested Held::Run must pause until wait finishes"
+        );
+        assert!(has_waiting());
+
+        {
+            let _guard = releasing(Releaser::Queue);
+            assert_eq!(drain_held_inner(false, |_, _| {}, |_, _, _, _| None), None);
+        }
+        assert_eq!(crate::fence::value(done), 1);
+
+        assert_eq!(release_com(done), 0);
+        assert_eq!(release_com(q), 0);
     }
 
     /// Suspend returns only once what was sent to the card has landed: with
