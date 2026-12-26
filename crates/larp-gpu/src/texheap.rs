@@ -210,10 +210,14 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     Some([count, pooled, all])
 }
 
+fn should_trim_empty_blocks(low_ram_host: bool, _aggressive: bool) -> bool {
+    low_ram_host
+}
+
 /// Releases any completely empty placed-texture pool blocks under
-/// `LARP_LOW_RAM_HOST=1` when memory is tight.
+/// `LARP_LOW_RAM_HOST=1`.
 pub(crate) fn trim_idle(aggressive: bool) {
-    if !crate::host::low_ram_host() || !aggressive {
+    if !should_trim_empty_blocks(crate::host::low_ram_host(), aggressive) {
         return;
     }
     let Some(allocator) = ALLOCATOR.get().and_then(|a| a.as_ref()) else {
@@ -231,7 +235,7 @@ pub(crate) fn trim_idle(aggressive: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BLOCK, block_bytes_for};
+    use super::{BLOCK, block_bytes_for, should_trim_empty_blocks};
 
     #[test]
     fn block_bytes_shrinks_for_low_ram_host() {
@@ -239,5 +243,13 @@ mod tests {
         assert_eq!(block_bytes_for(true, false), 32 << 20);
         assert_eq!(block_bytes_for(false, true), 8 << 20);
         assert_eq!(block_bytes_for(true, true), 8 << 20);
+    }
+
+    #[test]
+    fn trim_empty_blocks_runs_for_low_ram_host_even_before_acute_pressure() {
+        assert!(!should_trim_empty_blocks(false, false));
+        assert!(!should_trim_empty_blocks(false, true));
+        assert!(should_trim_empty_blocks(true, false));
+        assert!(should_trim_empty_blocks(true, true));
     }
 }

@@ -1277,6 +1277,27 @@ pub(crate) fn low_ram_pressure_aggressive() -> bool {
             || crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target()))
 }
 
+fn run_idle_trims(now: u64, aggressive: bool) {
+    crate::shadow::let_go_idle();
+    let finished = finished();
+    trim_spare(now, aggressive);
+    crate::shadow::trim_uploads(finished, now);
+    crate::heapfeed::trim_uploads(finished, now);
+    crate::texevents::trim_uploads(now);
+    crate::pieces::trim_uploads(now);
+    crate::heaps::trim_idle(finished, now, aggressive);
+    crate::ownedslab::trim_idle(now, aggressive);
+    crate::texheap::trim_idle(aggressive);
+}
+
+/// Runs a lightweight low-RAM sweep before launching external shader compiler
+/// work when free physical RAM is critically low.
+pub(crate) fn trim_before_pipeline_compile() {
+    if low_ram_host() && available_physical_ram().is_some_and(|b| b < (512 << 20)) {
+        sweep();
+    }
+}
+
 /// Once a second (or every 500 ms under `LARP_LOW_RAM_HOST=1` pressure), before
 /// a submission starts: lets go of what nothing names any more (copies of windows
 /// of title memory) and trims idle staging/heap memory.
@@ -1301,16 +1322,7 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
-    crate::shadow::let_go_idle();
-    let finished = finished();
-    trim_spare(now, aggressive);
-    crate::shadow::trim_uploads(finished, now);
-    crate::heapfeed::trim_uploads(finished, now);
-    crate::texevents::trim_uploads(now);
-    crate::pieces::trim_uploads(now);
-    crate::heaps::trim_idle(finished, now, aggressive);
-    crate::ownedslab::trim_idle(now, aggressive);
-    crate::texheap::trim_idle(aggressive);
+    run_idle_trims(now, aggressive);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -17887,6 +17899,38 @@ mod execute_own_retirement_tests {
     }
 }
 
+const PRESENT_UPLOAD_DRAIN_COOLDOWN_MS: u64 = 2_000;
+
+fn should_present_drain_uploaded_for(
+    low_ram_host: bool,
+    over_cap_hysteresis: bool,
+    now: u64,
+    last: u64,
+) -> bool {
+    low_ram_host && over_cap_hysteresis && now >= last.saturating_add(PRESENT_UPLOAD_DRAIN_COOLDOWN_MS)
+}
+
+/// Drains in-flight GPU work at Present when `UPLOADED_LIVE` exceeds its cap by
+/// hysteresis (+32 MiB) so `let_go_idle()` can safely evict over-cap descriptors.
+fn present_drain_over_cap_uploaded() {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if !should_present_drain_uploaded_for(
+        low_ram_host(),
+        crate::shadow::uploaded_over_cap_by(crate::shadow::UPLOADED_HYSTERESIS_BYTES),
+        now,
+        last,
+    ) || LAST
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    settle_now(WHY_SYNC);
+    run_idle_trims(now, low_ram_pressure_aggressive());
+}
+
 impl Host {
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
@@ -17950,6 +17994,7 @@ impl Host {
                 );
             }
         }
+        present_drain_over_cap_uploaded();
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
@@ -20604,6 +20649,14 @@ mod fault_address_tests {
         assert_eq!(spare_most_for(true), 16 << 20);
         assert_eq!(reaper_byte_budget_for(false), 64 << 20);
         assert_eq!(reaper_byte_budget_for(true), 16 << 20);
+    }
+
+    #[test]
+    fn present_upload_drain_respects_hysteresis_and_cooldown() {
+        assert!(!should_present_drain_uploaded_for(false, true, 5_000, 0));
+        assert!(!should_present_drain_uploaded_for(true, false, 5_000, 0));
+        assert!(!should_present_drain_uploaded_for(true, true, 3_999, 2_000));
+        assert!(should_present_drain_uploaded_for(true, true, 4_000, 2_000));
     }
 
     #[test]

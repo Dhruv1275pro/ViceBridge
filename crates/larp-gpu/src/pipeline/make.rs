@@ -467,11 +467,61 @@ fn keep_drawn_pipelines_enabled() -> bool {
 /// and a PC with a small page file ran out of it at the menu (AURA, 11/12).
 const COMMIT_PAUSE_BYTES: u64 = 2 << 30;
 const COMMIT_RESUME_BYTES: u64 = 3 << 30;
+/// Under `LARP_LOW_RAM_HOST=1`, pause speculative background PSO compiles when
+/// free physical RAM falls below 512 MiB so external shader compilers retain
+/// headroom, resuming once 768 MiB is free. `REQUESTED` draw compiles still run.
+const LOW_RAM_SPECULATIVE_PAUSE_BYTES: u64 = 512 << 20;
+const LOW_RAM_SPECULATIVE_RESUME_BYTES: u64 = 768 << 20;
 /// How often the extra workers look at the headroom: the sample walks the
 /// system's processes, too slow for every pipeline.
 const COMMIT_PAUSE_SAMPLE: Duration = Duration::from_millis(250);
 
 static COMMIT_PAUSED: AtomicBool = AtomicBool::new(false);
+static LOW_RAM_SPECULATIVE_PAUSED: AtomicBool = AtomicBool::new(false);
+
+fn low_ram_speculative_paused_for(
+    low_ram_host: bool,
+    paused: bool,
+    avail_ram_bytes: Option<u64>,
+) -> bool {
+    if !low_ram_host {
+        return false;
+    }
+    let Some(avail) = avail_ram_bytes else {
+        return paused;
+    };
+    if paused {
+        avail < LOW_RAM_SPECULATIVE_RESUME_BYTES
+    } else {
+        avail < LOW_RAM_SPECULATIVE_PAUSE_BYTES
+    }
+}
+
+fn low_ram_speculative_paused() -> bool {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if !crate::host::low_ram_host() {
+        return false;
+    }
+    let paused = LOW_RAM_SPECULATIVE_PAUSED.load(Ordering::Relaxed);
+    {
+        let Ok(mut last) = LAST.try_lock() else { return paused };
+        if last.is_some_and(|at| at.elapsed() < COMMIT_PAUSE_SAMPLE) {
+            return paused;
+        }
+        *last = Some(Instant::now());
+    }
+    let now = low_ram_speculative_paused_for(true, paused, crate::host::available_physical_ram());
+    if now != paused {
+        LOW_RAM_SPECULATIVE_PAUSED.store(now, Ordering::Relaxed);
+        tracing::info!(
+            paused = now,
+            avail_ram_mb = crate::host::available_physical_ram().map_or(0, |b| b >> 20),
+            "pipelines (LARP_LOW_RAM_HOST): {} speculative background compiles to preserve shader compiler RAM",
+            if now { "pausing" } else { "resuming" }
+        );
+    }
+    now
+}
 
 /// Whether the extra workers wait now ([`COMMIT_PAUSE_BYTES`]).
 fn commit_paused() -> bool {
@@ -2267,17 +2317,25 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_with(worker, true)
+    }
+
+    fn pop_with(&mut self, worker: usize, allow_speculative: bool) -> Option<Arc<Pending>> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| self.pop_graphics())?;
+        let p = if allow_speculative {
+            requested
+                .or_else(|| {
+                    std::iter::from_fn(|| self.compute_queued.pop_front())
+                        .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+                })
+                .or_else(|| self.pop_graphics())?
+        } else {
+            requested?
+        };
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -2357,10 +2415,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn next(worker: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
+        let allow_speculative = !low_ram_speculative_paused();
+        if let Some(p) = queue.pop_with(worker, allow_speculative) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = if allow_speculative {
+            AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner())
+        } else {
+            AVAILABLE
+                .wait_timeout(queue, COMMIT_PAUSE_SAMPLE)
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        };
     }
 }
 
@@ -3328,6 +3394,12 @@ mod tests {
         assert!(!should_cap_speculative_queue(true, QUEUED, 127));
         assert!(should_cap_speculative_queue(true, QUEUED, 128));
         assert!(should_cap_speculative_queue(true, QUEUED, 1_200));
+
+        assert!(!low_ram_speculative_paused_for(false, false, Some(32 << 20)));
+        assert!(!low_ram_speculative_paused_for(true, false, Some(512 << 20)));
+        assert!(low_ram_speculative_paused_for(true, false, Some(511 << 20)));
+        assert!(low_ram_speculative_paused_for(true, true, Some(767 << 20)));
+        assert!(!low_ram_speculative_paused_for(true, true, Some(768 << 20)));
     }
 
     #[test]

@@ -1811,9 +1811,23 @@ pub(crate) fn let_go_idle() {
 }
 
 const DEFAULT_UPLOADED_CAP_BYTES: u64 = 96 << 20;
+pub(crate) const UPLOADED_HYSTERESIS_BYTES: u64 = 32 << 20;
 
 fn allow_over_cap_descriptor_eviction(flying: bool, queue_waiting: bool) -> bool {
     !flying && !queue_waiting
+}
+
+fn uploaded_over_cap_by_for(low_ram_host: bool, live_bytes: u64, cap_bytes: u64, hysteresis_bytes: u64) -> bool {
+    low_ram_host && live_bytes > cap_bytes.saturating_add(hysteresis_bytes)
+}
+
+pub(crate) fn uploaded_over_cap_by(hysteresis_bytes: u64) -> bool {
+    uploaded_over_cap_by_for(
+        crate::host::low_ram_host(),
+        UPLOADED_LIVE[1].load(Ordering::Relaxed),
+        uploaded_cap_bytes(),
+        hysteresis_bytes,
+    )
 }
 
 fn uploaded_idle_limits(aggressive: bool) -> (u64, u64) {
@@ -5548,11 +5562,16 @@ mod grid_start_tests {
 
     #[test]
     fn over_cap_descriptor_eviction_requires_idle_gpu_and_queues() {
-        use super::allow_over_cap_descriptor_eviction;
+        use super::{UPLOADED_HYSTERESIS_BYTES, allow_over_cap_descriptor_eviction, uploaded_over_cap_by_for};
+        const MIB: u64 = 1 << 20;
         assert!(allow_over_cap_descriptor_eviction(false, false));
         assert!(!allow_over_cap_descriptor_eviction(true, false));
         assert!(!allow_over_cap_descriptor_eviction(false, true));
         assert!(!allow_over_cap_descriptor_eviction(true, true));
+
+        assert!(!uploaded_over_cap_by_for(false, 220 * MIB, 160 * MIB, UPLOADED_HYSTERESIS_BYTES));
+        assert!(!uploaded_over_cap_by_for(true, 192 * MIB, 160 * MIB, UPLOADED_HYSTERESIS_BYTES));
+        assert!(uploaded_over_cap_by_for(true, 193 * MIB, 160 * MIB, UPLOADED_HYSTERESIS_BYTES));
     }
 
     #[test]

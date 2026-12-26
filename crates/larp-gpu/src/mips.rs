@@ -1694,16 +1694,17 @@ impl Store {
         self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        let aggressive = crate::host::low_ram_host() && crate::host::low_ram_pressure_aggressive();
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit_for(None, kept_cap(), crate::host::low_ram_host());
+            self.limit = effective_kept_limit_for(None, kept_cap(), crate::host::low_ram_host(), aggressive);
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit_for(Some(f.target()), kept_cap(), crate::host::low_ram_host());
+        self.limit = effective_kept_limit_for(Some(f.target()), kept_cap(), crate::host::low_ram_host(), aggressive);
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -1758,6 +1759,13 @@ pub(crate) fn log_low_ram_once() {
     }
 }
 
+fn effective_kept_limit_for(target: Option<u64>, cap: Option<u64>, low_ram_host: bool, aggressive: bool) -> u64 {
+    if cap.is_none() && low_ram_host && aggressive {
+        return 0;
+    }
+    kept_limit_for(target, cap, low_ram_host)
+}
+
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
@@ -1793,7 +1801,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit_for, parse_kept_cap};
+    use super::{effective_kept_limit_for, kept_limit_for, parse_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -1804,6 +1812,9 @@ mod kept_cap_tests {
         assert_eq!(kept_limit_for(Some(u64::MAX), None, false), 512 << 20);
         assert_eq!(kept_limit_for(Some(7680 << 20), Some(0), false), 0);
         assert_eq!(kept_limit_for(Some(7680 << 20), Some(1024 << 20), true), 1024 << 20);
+        assert_eq!(effective_kept_limit_for(Some(7680 << 20), None, true, false), 320 << 20);
+        assert_eq!(effective_kept_limit_for(Some(7680 << 20), None, true, true), 0);
+        assert_eq!(effective_kept_limit_for(Some(7680 << 20), Some(64 << 20), true, true), 64 << 20);
     }
 
     #[test]

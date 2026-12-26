@@ -793,6 +793,7 @@ fn pipeline_in<T>(
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
+            crate::host::trim_before_pipeline_compile();
             let created = Instant::now();
             let made = {
                 let _compile = compile_guard();
@@ -843,6 +844,7 @@ fn pipeline_in<T>(
             ("its blob damaged".to_owned(), true)
         }
     };
+    crate::host::trim_before_pipeline_compile();
     let created = Instant::now();
     let pso = {
         let _compile = compile_guard();
